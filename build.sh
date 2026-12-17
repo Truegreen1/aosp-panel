@@ -32,7 +32,7 @@ fi
 AAPT=$(find_tool aapt)
 ZIPALIGN=$(find_tool zipalign)
 APKSIGNER=$(find_tool apksigner)
-OUT="build/aospqs-v0.6.apk"
+OUT="build/aospqs-v0.7.apk"
 
 echo "Using android.jar: $AJ"
 rm -rf build

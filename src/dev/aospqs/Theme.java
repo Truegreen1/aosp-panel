@@ -14,41 +14,40 @@ import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 
 /**
- * Material 3 / Pixel dark tonal palette and shared view/animation helpers.
+ * Pixel OS / Material 3 dark OLED palette and animation helpers.
  * Uses only Android API 23+ framework classes for zero-dependency builds.
  */
 final class Theme {
-    // Surface & scrim colors (Pixel dark quick settings)
-    static final int SCRIM             = 0xE60D0F12;
-    static final int SURFACE           = 0xFF1F2227;
-    static final int SURFACE_ALT       = 0xFF282C33;
-    static final int SURFACE_DIM       = 0xFF17191D;
+    // Deep OLED Pixel quick settings scrim & tonal surfaces
+    static final int SCRIM             = 0xF507090C;
+    static final int SURFACE           = 0xFF1F232B;
+    static final int SURFACE_ALT       = 0xFF282D37;
+    static final int SURFACE_DIM       = 0xFF14171C;
 
     // Accent colors (Material You Pixel blue)
     static final int ACCENT            = 0xFFA8C7FA;
     static final int ON_ACCENT         = 0xFF062E6F;
-    static final int ACCENT_CONTAINER  = 0xFF284777;
-    static final int ON_ACCENT_SOFT    = 0xFFD3E3FD;
+    static final int ON_ACCENT_SOFT    = 0xFFD8E6FF;
 
     // Text & icon colors
-    static final int ON_SURFACE        = 0xFFE3E2E6;
-    static final int ON_SURFACE_MUTED  = 0xFF9EA3AE;
-    static final int ON_SURFACE_DIM    = 0xFF6B707A;
+    static final int ON_SURFACE        = 0xFFECEEF2;
+    static final int ON_SURFACE_MUTED  = 0xFFA2A8B4;
+    static final int ON_SURFACE_DIM    = 0xFF666C78;
 
     // Ripple tints
-    static final int RIPPLE_LIGHT      = 0x33FFFFFF;
-    static final int RIPPLE_DARK       = 0x26062E6F;
+    static final int RIPPLE_LIGHT      = 0x2EFFFFFF;
+    static final int RIPPLE_DARK       = 0x24062E6F;
 
     // Shared typefaces
     static final Typeface FONT_REGULAR = Typeface.create("sans-serif", Typeface.NORMAL);
     static final Typeface FONT_MEDIUM  = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
-    // Corner radii (dp)
-    static final int RADIUS_TILE_OFF   = 38;
-    static final int RADIUS_TILE_ON    = 22;
-    static final int RADIUS_CARD       = 28;
-    static final int RADIUS_PILL       = 24;
-    static final int RADIUS_CHIP       = 20;
+    // Corner radii (dp) — tuned to Pixel OS 15/16 proportions
+    static final int RADIUS_TILE_OFF   = 32;
+    static final int RADIUS_TILE_ON    = 20;
+    static final int RADIUS_CARD       = 26;
+    static final int RADIUS_PILL       = 26;
+    static final int RADIUS_CHIP       = 18;
 
     private Theme() {}
 
@@ -73,9 +72,6 @@ final class Theme {
         return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask);
     }
 
-    /**
-     * Attaches a subtle Pixel-style press scale spring without overriding click/long-click.
-     */
     static void attachPressScale(final View target, final float pressedScale) {
         target.setOnTouchListener(new View.OnTouchListener() {
             @Override
@@ -85,15 +81,15 @@ final class Theme {
                     v.animate()
                         .scaleX(pressedScale)
                         .scaleY(pressedScale)
-                        .setDuration(90)
+                        .setDuration(85)
                         .setInterpolator(new DecelerateInterpolator())
                         .start();
                 } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     v.animate()
                         .scaleX(1f)
                         .scaleY(1f)
-                        .setDuration(220)
-                        .setInterpolator(new OvershootInterpolator(1.3f))
+                        .setDuration(210)
+                        .setInterpolator(new OvershootInterpolator(1.2f))
                         .start();
                 }
                 return false;
@@ -104,7 +100,7 @@ final class Theme {
     static void fadeIn(View v, long duration) {
         v.animate().cancel();
         v.setAlpha(0f);
-        v.setTranslationY(-dpf(v.getContext(), 8));
+        v.setTranslationY(-dpf(v.getContext(), 6));
         v.setVisibility(View.VISIBLE);
         v.animate()
             .alpha(1f)
@@ -115,27 +111,11 @@ final class Theme {
             .start();
     }
 
-    static void fadeOut(final View v, long duration) {
-        v.animate().cancel();
-        v.animate()
-            .alpha(0f)
-            .setDuration(duration)
-            .setInterpolator(new DecelerateInterpolator())
-            .setListener(new AnimatorListenerAdapter() {
-                @Override
-                public void onAnimationEnd(Animator animation) {
-                    v.setVisibility(View.INVISIBLE);
-                    v.setAlpha(1f);
-                }
-            })
-            .start();
-    }
-
     static int statusBarHeight(Context c) {
         int resId = c.getResources().getIdentifier("status_bar_height", "dimen", "android");
         if (resId > 0) {
             return c.getResources().getDimensionPixelSize(resId);
         }
-        return dp(c, 36);
+        return dp(c, 34);
     }
 }

@@ -4,7 +4,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.ViewParent;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -20,9 +23,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Full Pixel / AOSP Material 3 Quick Settings overlay panel.
- * Builds the layout skeleton once and updates TileViews in place to prevent flicker,
- * interrupted drags, and lost animations.
+ * Full Pixel OS / AOSP Material 3 Quick Settings overlay panel.
+ * Includes a touch-claiming QsScrollView so Samsung's shade doesn't steal vertical scrolls.
  */
 final class PanelView extends LinearLayout {
     interface ModeListener {
@@ -40,7 +42,7 @@ final class PanelView extends LinearLayout {
     private final ModeListener modeListener;
     private final LinearLayout headerRow;
     private final LinearLayout bodyContent;
-    private final ScrollView scroller;
+    private final QsScrollView scroller;
     private final BrightnessBar brightnessBar;
     private final MediaCard mediaCard;
     private final LinearLayout gridContainer;
@@ -62,8 +64,8 @@ final class PanelView extends LinearLayout {
         setClickable(true);
         setBackgroundColor(Theme.SCRIM);
 
-        int topPad = Theme.statusBarHeight(c) + Theme.dp(c, 8);
-        setPadding(Theme.dp(c, 16), topPad, Theme.dp(c, 16), Theme.dp(c, 12));
+        int topPad = Theme.statusBarHeight(c) + Theme.dp(c, 4);
+        setPadding(Theme.dp(c, 16), topPad, Theme.dp(c, 16), Theme.dp(c, 8));
 
         // 1. Header: Clock + Date | Settings | Power | Stock/AOSP toggle
         headerRow = new LinearLayout(c);
@@ -74,7 +76,7 @@ final class PanelView extends LinearLayout {
         cc.setOrientation(VERTICAL);
         TextClock clock = new TextClock(c);
         clock.setTypeface(Theme.FONT_MEDIUM);
-        clock.setTextSize(30);
+        clock.setTextSize(28);
         clock.setTextColor(Theme.ON_SURFACE);
         cc.addView(clock, new LayoutParams(-2, -2));
 
@@ -82,7 +84,7 @@ final class PanelView extends LinearLayout {
         date.setFormat12Hour("EEE, MMM d");
         date.setFormat24Hour("EEE, MMM d");
         date.setTypeface(Theme.FONT_REGULAR);
-        date.setTextSize(13);
+        date.setTextSize(12.5f);
         date.setTextColor(Theme.ON_SURFACE_MUTED);
         cc.addView(date, new LayoutParams(-2, -2));
         clockCol = cc;
@@ -94,7 +96,7 @@ final class PanelView extends LinearLayout {
                 openSettings();
             }
         });
-        LayoutParams iconLp = new LayoutParams(Theme.dp(c, 40), Theme.dp(c, 40));
+        LayoutParams iconLp = new LayoutParams(Theme.dp(c, 36), Theme.dp(c, 36));
         iconLp.rightMargin = Theme.dp(c, 6);
         headerRow.addView(settingsBtn, iconLp);
 
@@ -104,17 +106,17 @@ final class PanelView extends LinearLayout {
                 openPowerMenu();
             }
         });
-        LayoutParams pwrLp = new LayoutParams(Theme.dp(c, 40), Theme.dp(c, 40));
+        LayoutParams pwrLp = new LayoutParams(Theme.dp(c, 36), Theme.dp(c, 36));
         pwrLp.rightMargin = Theme.dp(c, 8);
         headerRow.addView(powerBtn, pwrLp);
 
         modeChip = new TextView(c);
         modeChip.setText("Stock");
         modeChip.setTypeface(Theme.FONT_MEDIUM);
-        modeChip.setTextSize(12.5f);
+        modeChip.setTextSize(12f);
         modeChip.setTextColor(Theme.ON_SURFACE);
         modeChip.setGravity(Gravity.CENTER);
-        modeChip.setPadding(Theme.dp(c, 14), 0, Theme.dp(c, 14), 0);
+        modeChip.setPadding(Theme.dp(c, 13), 0, Theme.dp(c, 13), 0);
         modeChip.setBackground(Theme.rippleRounded(c, Theme.SURFACE_ALT, Theme.RADIUS_CHIP, Theme.RIPPLE_LIGHT));
         Theme.attachPressScale(modeChip, 0.94f);
         modeChip.setOnClickListener(new OnClickListener() {
@@ -123,17 +125,19 @@ final class PanelView extends LinearLayout {
                 setSamsungMode(!samsungMode);
             }
         });
-        headerRow.addView(modeChip, new LayoutParams(-2, Theme.dp(c, 36)));
+        headerRow.addView(modeChip, new LayoutParams(-2, Theme.dp(c, 34)));
 
         LayoutParams headerLp = new LayoutParams(-1, -2);
-        headerLp.bottomMargin = Theme.dp(c, 14);
+        headerLp.bottomMargin = Theme.dp(c, 12);
         addView(headerRow, headerLp);
 
-        // 2. Scrollable body: Brightness | Media | 2-col Tile Grid
-        scroller = new ScrollView(c);
+        // 2. Scrollable body with touch-claim support for One UI shade
+        scroller = new QsScrollView(c);
         scroller.setVerticalScrollBarEnabled(false);
-        scroller.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scroller.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
         scroller.setFillViewport(false);
+        scroller.setClipToPadding(false);
+        scroller.setPadding(0, 0, 0, Theme.dp(c, 18));
 
         bodyContent = new LinearLayout(c);
         bodyContent.setOrientation(VERTICAL);
@@ -158,10 +162,10 @@ final class PanelView extends LinearLayout {
         // 3. Subtle bottom Pixel pill handle
         LinearLayout footer = new LinearLayout(c);
         footer.setGravity(Gravity.CENTER);
-        footer.setPadding(0, Theme.dp(c, 10), 0, Theme.dp(c, 4));
+        footer.setPadding(0, Theme.dp(c, 8), 0, Theme.dp(c, 4));
         handleView = new View(c);
-        handleView.setBackground(Theme.rounded(c, 0x55E3E2E6, 2));
-        footer.addView(handleView, new LayoutParams(Theme.dp(c, 40), Theme.dp(c, 4)));
+        handleView.setBackground(Theme.rounded(c, 0x4DECEEF2, 2));
+        footer.addView(handleView, new LayoutParams(Theme.dp(c, 36), Theme.dp(c, 4)));
         addView(footer, new LayoutParams(-1, -2));
     }
 
@@ -205,7 +209,7 @@ final class PanelView extends LinearLayout {
         if (visible && !samsungMode) {
             brightnessBar.syncFromSystem();
             mediaCard.refreshSessions();
-            Theme.fadeIn(this, 180);
+            Theme.fadeIn(this, 160);
         } else if (!visible) {
             animate().cancel();
             setVisibility(View.INVISIBLE);
@@ -253,7 +257,7 @@ final class PanelView extends LinearLayout {
     private void rebuildGrid(List<String> orderedSpecs) {
         gridContainer.removeAllViews();
         int count = orderedSpecs.size();
-        int rowHeight = Theme.dp(ctx, 74);
+        int rowHeight = Theme.dp(ctx, 64);
         int gap = Theme.dp(ctx, 4);
 
         LinearLayout row = null;
@@ -328,11 +332,11 @@ final class PanelView extends LinearLayout {
 
     private static FrameLayout headerIconBtn(Context c, int iconKind, OnClickListener click) {
         FrameLayout btn = new FrameLayout(c);
-        btn.setBackground(Theme.rippleRounded(c, Theme.SURFACE_ALT, 20, Theme.RIPPLE_LIGHT));
+        btn.setBackground(Theme.rippleRounded(c, Theme.SURFACE_ALT, 18, Theme.RIPPLE_LIGHT));
         ImageView iv = new ImageView(c);
-        iv.setImageDrawable(Icons.make(c, iconKind, Theme.ON_SURFACE, 20));
-        btn.addView(iv, new FrameLayout.LayoutParams(Theme.dp(c, 20), Theme.dp(c, 20), Gravity.CENTER));
-        Theme.attachPressScale(btn, 0.90f);
+        iv.setImageDrawable(Icons.make(c, iconKind, Theme.ON_SURFACE, 18));
+        btn.addView(iv, new FrameLayout.LayoutParams(Theme.dp(c, 18), Theme.dp(c, 18), Gravity.CENTER));
+        Theme.attachPressScale(btn, 0.88f);
         btn.setOnClickListener(click);
         return btn;
     }
@@ -343,6 +347,44 @@ final class PanelView extends LinearLayout {
             return XposedHelpers.getObjectField(o, name);
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    /**
+     * ScrollView that claims vertical touch gestures from Samsung's shade parent
+     * whenever content can scroll, preventing the shade from stealing drags.
+     */
+    private static final class QsScrollView extends ScrollView {
+        private final int touchSlop;
+        private float downY;
+
+        QsScrollView(Context c) {
+            super(c);
+            touchSlop = ViewConfiguration.get(c).getScaledTouchSlop();
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent ev) {
+            int action = ev.getActionMasked();
+            ViewParent p = getParent();
+            if (action == MotionEvent.ACTION_DOWN) {
+                downY = ev.getY();
+                if (p != null && (canScrollVertically(1) || canScrollVertically(-1))) {
+                    p.requestDisallowInterceptTouchEvent(true);
+                }
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                float dy = ev.getY() - downY;
+                boolean draggingUp = dy < -touchSlop;
+                boolean draggingDown = dy > touchSlop;
+                boolean canScroll = (draggingUp && canScrollVertically(1))
+                    || (draggingDown && canScrollVertically(-1));
+                if (p != null) {
+                    p.requestDisallowInterceptTouchEvent(canScroll);
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (p != null) p.requestDisallowInterceptTouchEvent(false);
+            }
+            return super.dispatchTouchEvent(ev);
         }
     }
 }

@@ -3,36 +3,36 @@ package dev.aospqs;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.database.ContentObserver;
-import android.graphics.drawable.ClipDrawable;
-import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.SeekBar;
 import de.robv.android.xposed.XposedBridge;
 
 /**
- * Pixel-style thick brightness slider with overlapping-tint sun icon,
- * auto-brightness toggle pill, and ContentObserver sync.
+ * Custom Canvas-drawn Pixel OS brightness pill slider.
+ * Renders the full 52dp pill height (avoiding Android SeekBar's maxHeight squash bug),
+ * smoothly clips a dual-tone sun icon right at the fill boundary, and pairs with an
+ * auto-brightness toggle button and live ContentObserver sync.
  */
 final class BrightnessBar extends LinearLayout {
     private static final int MIN_BRIGHTNESS = 2;
     private static final int MAX_BRIGHTNESS = 255;
 
-    private final SeekBar seekBar;
-    private final Icons.VectorIcon sunIcon;
+    private final PillSlider slider;
     private final FrameLayout autoBtn;
     private final Icons.VectorIcon autoIcon;
-    private final GradientDrawable autoBg;
     private final ContentResolver resolver;
     private boolean dragging = false;
     private boolean observing = false;
@@ -50,95 +50,29 @@ final class BrightnessBar extends LinearLayout {
         setOrientation(HORIZONTAL);
         setGravity(Gravity.CENTER_VERTICAL);
 
-        int barHeight = Theme.dp(c, 48);
+        int barHeight = Theme.dp(c, 52);
 
-        // Slider container (FrameLayout holds SeekBar + overlaid sun icon)
-        FrameLayout sliderWrap = new FrameLayout(c);
-        seekBar = new SeekBar(c);
-        seekBar.setMax(MAX_BRIGHTNESS);
-        seekBar.setPadding(0, 0, 0, 0);
-        seekBar.setThumb(null);
+        slider = new PillSlider(c);
+        LayoutParams sliderLp = new LayoutParams(0, barHeight, 1f);
+        sliderLp.rightMargin = Theme.dp(c, 8);
+        addView(slider, sliderLp);
 
-        GradientDrawable trackBg = Theme.rounded(c, Theme.SURFACE, Theme.RADIUS_PILL);
-        GradientDrawable fill = Theme.rounded(c, Theme.ACCENT, Theme.RADIUS_PILL);
-        LayerDrawable track = new LayerDrawable(new Drawable[] {
-            trackBg,
-            new ClipDrawable(fill, Gravity.LEFT, ClipDrawable.HORIZONTAL)
-        });
-        track.setId(0, android.R.id.background);
-        track.setId(1, android.R.id.progress);
-        seekBar.setProgressDrawable(track);
-
-        sliderWrap.addView(seekBar, new FrameLayout.LayoutParams(-1, barHeight));
-
-        sunIcon = new Icons.VectorIcon(Icons.SUN, Theme.ON_SURFACE, Theme.dp(c, 22));
-        ImageView sunView = new ImageView(c);
-        sunView.setImageDrawable(sunIcon);
-        FrameLayout.LayoutParams sunLp = new FrameLayout.LayoutParams(
-            Theme.dp(c, 22), Theme.dp(c, 22), Gravity.CENTER_VERTICAL | Gravity.START);
-        sunLp.leftMargin = Theme.dp(c, 15);
-        sliderWrap.addView(sunView, sunLp);
-
-        LayoutParams wrapLp = new LayoutParams(0, barHeight, 1f);
-        wrapLp.rightMargin = Theme.dp(c, 8);
-        addView(sliderWrap, wrapLp);
-
-        // Auto-brightness pill toggle button
+        // Auto-brightness circular pill button
         autoBtn = new FrameLayout(c);
-        autoBg = Theme.rounded(c, Theme.SURFACE, Theme.RADIUS_PILL);
-        autoBtn.setBackground(Theme.rippleRounded(c, Theme.SURFACE, Theme.RADIUS_PILL, Theme.RIPPLE_LIGHT));
         autoIcon = new Icons.VectorIcon(Icons.AUTO_BRIGHT, Theme.ON_SURFACE, Theme.dp(c, 22));
         ImageView autoIv = new ImageView(c);
         autoIv.setImageDrawable(autoIcon);
         autoBtn.addView(autoIv, new FrameLayout.LayoutParams(
             Theme.dp(c, 22), Theme.dp(c, 22), Gravity.CENTER));
-        Theme.attachPressScale(autoBtn, 0.92f);
+        Theme.attachPressScale(autoBtn, 0.90f);
         autoBtn.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 toggleAutoBrightness();
             }
         });
         addView(autoBtn, new LayoutParams(barHeight, barHeight));
-
-        // Prevent ScrollView from stealing horizontal drag gestures
-        seekBar.setOnTouchListener(new OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                int action = event.getActionMasked();
-                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
-                    if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
-                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                    if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
-                }
-                return false;
-            }
-        });
-
-        seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                updateSunTint(value);
-                if (fromUser) {
-                    int clamped = Math.max(MIN_BRIGHTNESS, value);
-                    try {
-                        Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, clamped);
-                    } catch (Throwable t) {
-                        XposedBridge.log("AOSPQS brightness write failed: " + t);
-                    }
-                }
-            }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar bar) {
-                dragging = true;
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar bar) {
-                dragging = false;
-            }
-        });
 
         syncFromSystem();
     }
@@ -167,14 +101,12 @@ final class BrightnessBar extends LinearLayout {
 
     void syncFromSystem() {
         int val = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128);
-        val = Math.max(0, Math.min(MAX_BRIGHTNESS, val));
-        seekBar.setProgress(val);
-        updateSunTint(val);
+        val = Math.max(MIN_BRIGHTNESS, Math.min(MAX_BRIGHTNESS, val));
+        slider.setFraction((float) val / (float) MAX_BRIGHTNESS);
 
         int mode = Settings.System.getInt(
             resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
         boolean isAuto = mode == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC;
-        autoBg.setColor(isAuto ? Theme.ACCENT : Theme.SURFACE);
         autoBtn.setBackground(Theme.rippleRounded(
             getContext(),
             isAuto ? Theme.ACCENT : Theme.SURFACE,
@@ -182,6 +114,16 @@ final class BrightnessBar extends LinearLayout {
             isAuto ? Theme.RIPPLE_DARK : Theme.RIPPLE_LIGHT
         ));
         autoIcon.setIconColor(isAuto ? Theme.ON_ACCENT : Theme.ON_SURFACE);
+    }
+
+    private void writeBrightness(float fraction) {
+        int val = Math.round(fraction * MAX_BRIGHTNESS);
+        val = Math.max(MIN_BRIGHTNESS, Math.min(MAX_BRIGHTNESS, val));
+        try {
+            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, val);
+        } catch (Throwable t) {
+            XposedBridge.log("AOSPQS brightness write failed: " + t);
+        }
     }
 
     private void toggleAutoBrightness() {
@@ -198,8 +140,136 @@ final class BrightnessBar extends LinearLayout {
         }
     }
 
-    private void updateSunTint(int value) {
-        // Flip icon to dark blue once the bright accent bar passes behind it
-        sunIcon.setIconColor(value >= 38 ? Theme.ON_ACCENT : Theme.ON_SURFACE);
+    /**
+     * Full-height Canvas pill slider with rounded clip mask and dual-tone sun icon.
+     */
+    private final class PillSlider extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path clipPath = new Path();
+        private final RectF rect = new RectF();
+        private float fraction = 0.5f;
+        private int lastBucket = -1;
+
+        PillSlider(Context c) {
+            super(c);
+        }
+
+        void setFraction(float f) {
+            float clamped = Math.max(0f, Math.min(1f, f));
+            if (Math.abs(clamped - fraction) > 0.001f) {
+                fraction = clamped;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) return;
+
+            float r = h * 0.5f;
+            rect.set(0, 0, w, h);
+
+            // Clip entire slider to exact capsule shape
+            clipPath.reset();
+            clipPath.addRoundRect(rect, r, r, Path.Direction.CW);
+            canvas.save();
+            canvas.clipPath(clipPath);
+
+            // Unfilled track
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(Theme.SURFACE);
+            canvas.drawRect(rect, paint);
+
+            // Active rounded fill (always keeps at least one circle width visible like Pixel OS)
+            float fillEnd = Math.max(h, fraction * w);
+            paint.setColor(Theme.ACCENT);
+            canvas.drawRoundRect(new RectF(0, 0, fillEnd, h), r, r, paint);
+
+            // Crisp sun icon at the left end — dark on the filled side, light on the unfilled side
+            float cx = r;
+            float cy = r;
+            float iconSize = h * 0.44f;
+
+            // Draw white sun across whole icon area clipped to unfilled region
+            canvas.save();
+            canvas.clipRect(fillEnd, 0, w, h);
+            drawSun(canvas, cx, cy, iconSize, Theme.ON_SURFACE);
+            canvas.restore();
+
+            // Draw dark blue sun clipped to filled region
+            canvas.save();
+            canvas.clipRect(0, 0, fillEnd, h);
+            drawSun(canvas, cx, cy, iconSize, Theme.ON_ACCENT);
+            canvas.restore();
+
+            canvas.restore();
+        }
+
+        private void drawSun(Canvas canvas, float cx, float cy, float s, int color) {
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawCircle(cx, cy, s * 0.22f, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(s * 0.085f);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            for (int i = 0; i < 8; i++) {
+                double a = i * Math.PI / 4.0;
+                float r1 = s * 0.31f;
+                float r2 = s * 0.43f;
+                canvas.drawLine(
+                    cx + (float) Math.cos(a) * r1,
+                    cy + (float) Math.sin(a) * r1,
+                    cx + (float) Math.cos(a) * r2,
+                    cy + (float) Math.sin(a) * r2,
+                    paint
+                );
+            }
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                dragging = true;
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                updateFromX(e.getX(), true);
+                return true;
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                updateFromX(e.getX(), false);
+                return true;
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                dragging = false;
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                performClick();
+                return true;
+            }
+            return super.onTouchEvent(e);
+        }
+
+        @Override
+        public boolean performClick() {
+            return super.performClick();
+        }
+
+        private void updateFromX(float x, boolean force) {
+            float w = getWidth();
+            if (w <= 0) return;
+            float f = Math.max(0.01f, Math.min(1f, x / w));
+            if (force || Math.abs(f - fraction) > 0.002f) {
+                fraction = f;
+                invalidate();
+                writeBrightness(f);
+                int bucket = Math.round(f * 20f);
+                if (bucket != lastBucket) {
+                    lastBucket = bucket;
+                    if (bucket == 0 || bucket == 20) {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                    }
+                }
+            }
+        }
     }
 }

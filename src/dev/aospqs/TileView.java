@@ -13,6 +13,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.ImageView;
@@ -23,9 +24,8 @@ import de.robv.android.xposed.XposedHelpers;
 import java.lang.reflect.Method;
 
 /**
- * Reusable Pixel-style Quick Settings pill tile.
- * Updates in place with animated corner-radius morphing, color crossfades,
- * cached icon bitmaps, ripple feedback, press scale, and secondary status labels.
+ * Reusable Pixel OS Quick Settings tile with compact proportions,
+ * animated pill-to-squircle morphing, cached icons, and secondary labels.
  */
 final class TileView extends LinearLayout {
     private static final ArgbEvaluator ARGB = new ArgbEvaluator();
@@ -46,7 +46,7 @@ final class TileView extends LinearLayout {
         super(c);
         setOrientation(HORIZONTAL);
         setGravity(Gravity.CENTER_VERTICAL);
-        setPadding(Theme.dp(c, 16), Theme.dp(c, 10), Theme.dp(c, 14), Theme.dp(c, 10));
+        setPadding(Theme.dp(c, 16), Theme.dp(c, 8), Theme.dp(c, 12), Theme.dp(c, 8));
         setClickable(true);
         setFocusable(true);
 
@@ -57,9 +57,9 @@ final class TileView extends LinearLayout {
 
         iconView = new ImageView(c);
         iconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        int iconSize = Theme.dp(c, 22);
+        int iconSize = Theme.dp(c, 21);
         LayoutParams iconLp = new LayoutParams(iconSize, iconSize);
-        iconLp.rightMargin = Theme.dp(c, 12);
+        iconLp.rightMargin = Theme.dp(c, 11);
         addView(iconView, iconLp);
 
         LinearLayout textCol = new LinearLayout(c);
@@ -83,16 +83,18 @@ final class TileView extends LinearLayout {
 
         addView(textCol, new LayoutParams(0, -2, 1f));
 
-        Theme.attachPressScale(this, 0.95f);
+        Theme.attachPressScale(this, 0.955f);
         setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 invokeTile("click");
             }
         });
         setOnLongClickListener(new OnLongClickListener() {
             @Override
             public boolean onLongClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 invokeTile("longClick");
                 return true;
             }
@@ -119,19 +121,19 @@ final class TileView extends LinearLayout {
         float targetRadius;
         int targetRipple;
 
-        if (state == 2) { // STATE_ACTIVE
+        if (state == 2) {
             targetBg = Theme.ACCENT;
             targetFg = Theme.ON_ACCENT;
             targetSub = 0xCC062E6F;
             targetRadius = Theme.dpf(getContext(), Theme.RADIUS_TILE_ON);
             targetRipple = Theme.RIPPLE_DARK;
-        } else if (state == 0) { // STATE_UNAVAILABLE
+        } else if (state == 0) {
             targetBg = Theme.SURFACE_DIM;
             targetFg = Theme.ON_SURFACE_DIM;
             targetSub = Theme.ON_SURFACE_DIM;
             targetRadius = Theme.dpf(getContext(), Theme.RADIUS_TILE_OFF);
             targetRipple = Theme.RIPPLE_LIGHT;
-        } else { // STATE_INACTIVE
+        } else {
             targetBg = Theme.SURFACE;
             targetFg = Theme.ON_SURFACE;
             targetSub = Theme.ON_SURFACE_MUTED;
@@ -166,7 +168,7 @@ final class TileView extends LinearLayout {
     private void animateBg(final int fromColor, final int toColor, final float fromR, final float toR) {
         if (morphAnim != null) morphAnim.cancel();
         morphAnim = ValueAnimator.ofFloat(0f, 1f);
-        morphAnim.setDuration(220);
+        morphAnim.setDuration(200);
         morphAnim.setInterpolator(new DecelerateInterpolator(1.5f));
         morphAnim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
@@ -191,14 +193,12 @@ final class TileView extends LinearLayout {
             if (icon == null) return;
 
             int hash = System.identityHashCode(icon) ^ icon.hashCode();
-            if (hash == lastIconHash && iconView.getDrawable() != null) {
-                return;
-            }
+            if (hash == lastIconHash && iconView.getDrawable() != null) return;
+
             Drawable d = (Drawable) XposedHelpers.callMethod(icon, "getDrawable", getContext());
             if (d == null) return;
 
-            // Snapshot into our own Bitmap so Samsung's shared drawable is never mutated/tinted
-            int size = Theme.dp(getContext(), 22);
+            int size = Theme.dp(getContext(), 21);
             Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             Rect oldBounds = d.copyBounds();
             d.setBounds(0, 0, size, size);
