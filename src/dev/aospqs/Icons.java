@@ -11,7 +11,7 @@ import android.graphics.drawable.Drawable;
 
 /**
  * Lightweight Canvas-drawn Material-style vector icons.
- * Avoids relying on Unicode glyphs or external APK drawable resources.
+ * Zero external drawable dependencies.
  */
 final class Icons {
     static final int SUN           = 1;
@@ -23,7 +23,12 @@ final class Icons {
     static final int PREV          = 7;
     static final int NEXT          = 8;
     static final int MUSIC_NOTE    = 9;
-    static final int SWAP          = 10;
+    static final int EDIT          = 10;
+    static final int PLUS          = 11;
+    static final int CLOSE         = 12;
+    static final int CHECK         = 13;
+    static final int LEFT          = 14;
+    static final int RIGHT         = 15;
 
     private Icons() {}
 
@@ -71,7 +76,7 @@ final class Icons {
             canvas.translate(getBounds().left + (w - s) * 0.5f, getBounds().top + (h - s) * 0.5f);
             float cx = s * 0.5f;
             float cy = s * 0.5f;
-            float stroke = s * 0.085f;
+            float stroke = s * 0.08f;
             paint.setColor(color);
 
             switch (kind) {
@@ -102,8 +107,23 @@ final class Icons {
                 case MUSIC_NOTE:
                     drawMusicNote(canvas, cx, cy, s);
                     break;
-                case SWAP:
-                    drawSwap(canvas, cx, cy, s, stroke);
+                case EDIT:
+                    drawEdit(canvas, cx, cy, s, stroke);
+                    break;
+                case PLUS:
+                    drawPlus(canvas, cx, cy, s, stroke);
+                    break;
+                case CLOSE:
+                    drawClose(canvas, cx, cy, s, stroke);
+                    break;
+                case CHECK:
+                    drawCheck(canvas, cx, cy, s, stroke);
+                    break;
+                case LEFT:
+                    drawChevron(canvas, cx, cy, s, stroke, true);
+                    break;
+                case RIGHT:
+                    drawChevron(canvas, cx, cy, s, stroke, false);
                     break;
                 default:
                     break;
@@ -131,13 +151,12 @@ final class Icons {
         }
 
         private void drawAutoBrightness(Canvas canvas, float cx, float cy, float s, float stroke) {
-            // Outer sun ring + 'A' glyph
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(stroke * 0.9f);
-            canvas.drawCircle(cx, cy, s * 0.31f, paint);
+            canvas.drawCircle(cx, cy, s * 0.30f, paint);
             for (int i = 0; i < 8; i++) {
                 double a = i * Math.PI / 4.0;
-                float r1 = s * 0.38f;
+                float r1 = s * 0.37f;
                 float r2 = s * 0.45f;
                 canvas.drawLine(
                     cx + (float) Math.cos(a) * r1,
@@ -148,9 +167,9 @@ final class Icons {
                 );
             }
             Path aPath = new Path();
-            aPath.moveTo(cx - s * 0.13f, cy + s * 0.15f);
-            aPath.lineTo(cx, cy - s * 0.15f);
-            aPath.lineTo(cx + s * 0.13f, cy + s * 0.15f);
+            aPath.moveTo(cx - s * 0.12f, cy + s * 0.14f);
+            aPath.lineTo(cx, cy - s * 0.14f);
+            aPath.lineTo(cx + s * 0.12f, cy + s * 0.14f);
             canvas.drawPath(aPath, paint);
             canvas.drawLine(cx - s * 0.08f, cy + s * 0.04f, cx + s * 0.08f, cy + s * 0.04f, paint);
         }
@@ -158,11 +177,11 @@ final class Icons {
         private void drawSettings(Canvas canvas, float cx, float cy, float s, float stroke) {
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(stroke * 1.15f);
-            canvas.drawCircle(cx, cy, s * 0.25f, paint);
+            canvas.drawCircle(cx, cy, s * 0.24f, paint);
             paint.setStrokeWidth(stroke * 1.45f);
             for (int i = 0; i < 8; i++) {
                 double a = i * Math.PI / 4.0;
-                float r1 = s * 0.32f;
+                float r1 = s * 0.31f;
                 float r2 = s * 0.40f;
                 canvas.drawLine(
                     cx + (float) Math.cos(a) * r1,
@@ -179,9 +198,9 @@ final class Icons {
         private void drawPower(Canvas canvas, float cx, float cy, float s, float stroke) {
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(stroke * 1.05f);
-            RectF oval = new RectF(cx - s * 0.30f, cy - s * 0.27f, cx + s * 0.30f, cy + s * 0.33f);
+            RectF oval = new RectF(cx - s * 0.29f, cy - s * 0.26f, cx + s * 0.29f, cy + s * 0.32f);
             canvas.drawArc(oval, -52f, 284f, false, paint);
-            canvas.drawLine(cx, cy - s * 0.38f, cx, cy - s * 0.03f, paint);
+            canvas.drawLine(cx, cy - s * 0.37f, cx, cy - s * 0.03f, paint);
         }
 
         private void drawPlay(Canvas canvas, float cx, float cy, float s) {
@@ -204,9 +223,7 @@ final class Icons {
         private void drawSkip(Canvas canvas, float cx, float cy, float s, boolean prev) {
             paint.setStyle(Paint.Style.FILL);
             canvas.save();
-            if (prev) {
-                canvas.scale(-1f, 1f, cx, cy);
-            }
+            if (prev) canvas.scale(-1f, 1f, cx, cy);
             Path p = new Path();
             p.moveTo(cx - s * 0.26f, cy - s * 0.24f);
             p.lineTo(cx + s * 0.10f, cy);
@@ -227,13 +244,58 @@ final class Icons {
             canvas.drawLine(cx + s * 0.01f, cy - s * 0.28f, cx + s * 0.26f, cy - s * 0.20f, paint);
         }
 
-        private void drawSwap(Canvas canvas, float cx, float cy, float s, float stroke) {
+        private void drawEdit(Canvas canvas, float cx, float cy, float s, float stroke) {
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(stroke * 0.95f);
-            canvas.drawLine(cx - s * 0.28f, cy - s * 0.12f, cx + s * 0.26f, cy - s * 0.12f, paint);
-            canvas.drawLine(cx + s * 0.10f, cy - s * 0.28f, cx + s * 0.26f, cy - s * 0.12f, paint);
-            canvas.drawLine(cx + s * 0.28f, cy + s * 0.12f, cx - s * 0.26f, cy + s * 0.12f, paint);
-            canvas.drawLine(cx - s * 0.10f, cy + s * 0.28f, cx - s * 0.26f, cy + s * 0.12f, paint);
+            paint.setStrokeWidth(stroke * 1.0f);
+            Path p = new Path();
+            p.moveTo(cx - s * 0.28f, cy + s * 0.28f);
+            p.lineTo(cx - s * 0.22f, cy + s * 0.06f);
+            p.lineTo(cx + s * 0.14f, cy - s * 0.30f);
+            p.lineTo(cx + s * 0.30f, cy - s * 0.14f);
+            p.lineTo(cx - s * 0.06f, cy + s * 0.22f);
+            p.close();
+            canvas.drawPath(p, paint);
+            canvas.drawLine(cx + s * 0.05f, cy - s * 0.21f, cx + s * 0.21f, cy - s * 0.05f, paint);
+        }
+
+        private void drawPlus(Canvas canvas, float cx, float cy, float s, float stroke) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke * 1.2f);
+            canvas.drawLine(cx - s * 0.28f, cy, cx + s * 0.28f, cy, paint);
+            canvas.drawLine(cx, cy - s * 0.28f, cx, cy + s * 0.28f, paint);
+        }
+
+        private void drawClose(Canvas canvas, float cx, float cy, float s, float stroke) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke * 1.2f);
+            canvas.drawLine(cx - s * 0.24f, cy - s * 0.24f, cx + s * 0.24f, cy + s * 0.24f, paint);
+            canvas.drawLine(cx + s * 0.24f, cy - s * 0.24f, cx - s * 0.24f, cy + s * 0.24f, paint);
+        }
+
+        private void drawCheck(Canvas canvas, float cx, float cy, float s, float stroke) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke * 1.25f);
+            Path p = new Path();
+            p.moveTo(cx - s * 0.28f, cy + s * 0.02f);
+            p.lineTo(cx - s * 0.08f, cy + s * 0.24f);
+            p.lineTo(cx + s * 0.30f, cy - s * 0.20f);
+            canvas.drawPath(p, paint);
+        }
+
+        private void drawChevron(Canvas canvas, float cx, float cy, float s, float stroke, boolean left) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke * 1.2f);
+            Path p = new Path();
+            if (left) {
+                p.moveTo(cx + s * 0.14f, cy - s * 0.26f);
+                p.lineTo(cx - s * 0.14f, cy);
+                p.lineTo(cx + s * 0.14f, cy + s * 0.26f);
+            } else {
+                p.moveTo(cx - s * 0.14f, cy - s * 0.26f);
+                p.lineTo(cx + s * 0.14f, cy);
+                p.lineTo(cx - s * 0.14f, cy + s * 0.26f);
+            }
+            canvas.drawPath(p, paint);
         }
 
         @Override

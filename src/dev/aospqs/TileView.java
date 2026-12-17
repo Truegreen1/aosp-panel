@@ -1,6 +1,7 @@
 package dev.aospqs;
 
 import android.animation.ArgbEvaluator;
+import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -26,20 +27,28 @@ import de.robv.android.xposed.XposedHelpers;
 import java.lang.reflect.Method;
 
 /**
- * Dual-mode Material 3 Expressive Quick Settings tile:
- * - Wide mode: full pill tile with rounded icon badge on inactive state (A16 QPR1 split look)
- * - Compact mode: 1x1 circle (inactive) morphing into a rounded squircle (active)
+ * Dual-mode frosted Material 3 Expressive tile with animated morphing,
+ * subtle glass edge border, and Edit Mode controls (remove / reorder / resize).
  */
-final class TileView extends LinearLayout {
+final class TileView extends FrameLayout {
+    interface EditCallbacks {
+        void onRemove(String spec);
+        void onMove(String spec, int delta);
+        void onToggleSize(String spec);
+    }
+
     private static final ArgbEvaluator ARGB = new ArgbEvaluator();
 
+    private final String spec;
     private final boolean compact;
     private final GradientDrawable bgDrawable;
+    private final LinearLayout inner;
     private final FrameLayout iconWrap;
     private final GradientDrawable iconBadgeBg;
     private final ImageView iconView;
     private final TextView labelView;
     private final TextView subView;
+    private final LinearLayout editOverlay;
 
     private Object tile;
     private int currentState = -1;
@@ -47,25 +56,32 @@ final class TileView extends LinearLayout {
     private float currentRadiusPx;
     private int lastIconHash = 0;
     private ValueAnimator morphAnim;
+    private ObjectAnimator wiggleAnim;
+    private boolean editing = false;
 
-    TileView(Context c, boolean compact) {
+    TileView(Context c, final String spec, boolean compact, final EditCallbacks editCb) {
         super(c);
+        this.spec = spec;
         this.compact = compact;
-        setOrientation(HORIZONTAL);
-        setGravity(compact ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
-        if (compact) {
-            setPadding(0, 0, 0, 0);
-        } else {
-            setPadding(Theme.dp(c, 8), Theme.dp(c, 6), Theme.dp(c, 12), Theme.dp(c, 6));
-        }
         setClickable(true);
         setFocusable(true);
+        setClipChildren(false);
+        setClipToPadding(false);
 
         float offR = compact ? Theme.RADIUS_COMPACT_OFF : Theme.RADIUS_WIDE_OFF;
         currentRadiusPx = Theme.dpf(c, offR);
-        bgDrawable = Theme.rounded(c, Theme.SURFACE, offR);
+        bgDrawable = Theme.glassRounded(c, Theme.SURFACE, offR, Theme.GLASS_BORDER);
         GradientDrawable mask = Theme.rounded(c, 0xFFFFFFFF, offR);
         setBackground(new RippleDrawable(ColorStateList.valueOf(Theme.RIPPLE_LIGHT), bgDrawable, mask));
+
+        inner = new LinearLayout(c);
+        inner.setOrientation(LinearLayout.HORIZONTAL);
+        inner.setGravity(compact ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
+        if (compact) {
+            inner.setPadding(0, 0, 0, 0);
+        } else {
+            inner.setPadding(Theme.dp(c, 8), Theme.dp(c, 6), Theme.dp(c, 12), Theme.dp(c, 6));
+        }
 
         iconWrap = new FrameLayout(c);
         iconBadgeBg = Theme.rounded(c, 0x00000000, 14);
@@ -74,20 +90,20 @@ final class TileView extends LinearLayout {
         iconView = new ImageView(c);
         iconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
         int iconSize = Theme.dp(c, compact ? 22 : 20);
-        iconWrap.addView(iconView, new FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER));
+        iconWrap.addView(iconView, new LayoutParams(iconSize, iconSize, Gravity.CENTER));
 
         if (compact) {
-            addView(iconWrap, new LayoutParams(Theme.dp(c, 42), Theme.dp(c, 42)));
+            inner.addView(iconWrap, new LinearLayout.LayoutParams(Theme.dp(c, 42), Theme.dp(c, 42)));
             labelView = null;
             subView = null;
         } else {
             int badgeSize = Theme.dp(c, 44);
-            LayoutParams wrapLp = new LayoutParams(badgeSize, badgeSize);
+            LinearLayout.LayoutParams wrapLp = new LinearLayout.LayoutParams(badgeSize, badgeSize);
             wrapLp.rightMargin = Theme.dp(c, 10);
-            addView(iconWrap, wrapLp);
+            inner.addView(iconWrap, wrapLp);
 
             LinearLayout textCol = new LinearLayout(c);
-            textCol.setOrientation(VERTICAL);
+            textCol.setOrientation(LinearLayout.VERTICAL);
             textCol.setGravity(Gravity.CENTER_VERTICAL);
 
             labelView = new TextView(c);
@@ -95,7 +111,7 @@ final class TileView extends LinearLayout {
             labelView.setTextSize(13.5f);
             labelView.setSingleLine(true);
             labelView.setEllipsize(TextUtils.TruncateAt.END);
-            textCol.addView(labelView, new LayoutParams(-1, -2));
+            textCol.addView(labelView, new LinearLayout.LayoutParams(-1, -2));
 
             subView = new TextView(c);
             subView.setTypeface(Theme.FONT_REGULAR);
@@ -103,23 +119,70 @@ final class TileView extends LinearLayout {
             subView.setSingleLine(true);
             subView.setEllipsize(TextUtils.TruncateAt.END);
             subView.setVisibility(View.GONE);
-            textCol.addView(subView, new LayoutParams(-1, -2));
+            textCol.addView(subView, new LinearLayout.LayoutParams(-1, -2));
 
-            addView(textCol, new LayoutParams(0, -2, 1f));
+            inner.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1f));
         }
+
+        addView(inner, new LayoutParams(-1, -1));
+
+        // Edit mode floating pill toolbar
+        editOverlay = new LinearLayout(c);
+        editOverlay.setOrientation(LinearLayout.HORIZONTAL);
+        editOverlay.setGravity(Gravity.CENTER);
+        editOverlay.setVisibility(View.GONE);
+
+        View leftBtn = miniChip(c, Icons.LEFT, 0xCC111616, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                if (editCb != null) editCb.onMove(spec, -1);
+            }
+        });
+        View rightBtn = miniChip(c, Icons.RIGHT, 0xCC111616, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                if (editCb != null) editCb.onMove(spec, 1);
+            }
+        });
+        View removeBtn = miniChip(c, Icons.CLOSE, 0xCC9A2E2E, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                if (editCb != null) editCb.onRemove(spec);
+            }
+        });
+
+        int chipSize = Theme.dp(c, compact ? 22 : 26);
+        int gap = Theme.dp(c, 2);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(chipSize, chipSize);
+        clp.leftMargin = gap;
+        clp.rightMargin = gap;
+
+        editOverlay.addView(leftBtn, clp);
+        editOverlay.addView(rightBtn, new LinearLayout.LayoutParams(clp));
+        editOverlay.addView(removeBtn, new LinearLayout.LayoutParams(clp));
+
+        addView(editOverlay, new LayoutParams(-1, -1, Gravity.CENTER));
 
         Theme.attachPressScale(this, compact ? 0.90f : 0.955f);
         setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                popBounce();
-                invokeTile("click");
+                if (editing) {
+                    if (editCb != null) editCb.onToggleSize(spec);
+                } else {
+                    popBounce();
+                    invokeTile("click");
+                }
             }
         });
         setOnLongClickListener(new OnLongClickListener() {
             @Override
             public boolean onLongClick(View v) {
+                if (editing) return false;
                 v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 invokeTile("longClick");
                 return true;
@@ -129,6 +192,36 @@ final class TileView extends LinearLayout {
 
     boolean isCompact() {
         return compact;
+    }
+
+    void setEditing(boolean enable) {
+        if (editing == enable) return;
+        editing = enable;
+        editOverlay.setVisibility(enable ? View.VISIBLE : View.GONE);
+        inner.setAlpha(enable ? 0.35f : 1f);
+        if (enable) {
+            startWiggle();
+        } else {
+            stopWiggle();
+        }
+    }
+
+    private void startWiggle() {
+        stopWiggle();
+        float dir = (spec.hashCode() & 1) == 0 ? 1f : -1f;
+        wiggleAnim = ObjectAnimator.ofFloat(this, "rotation", -1.4f * dir, 1.4f * dir);
+        wiggleAnim.setDuration(150);
+        wiggleAnim.setRepeatMode(ValueAnimator.REVERSE);
+        wiggleAnim.setRepeatCount(ValueAnimator.INFINITE);
+        wiggleAnim.start();
+    }
+
+    private void stopWiggle() {
+        if (wiggleAnim != null) {
+            wiggleAnim.cancel();
+            wiggleAnim = null;
+        }
+        setRotation(0f);
     }
 
     void bind(Object tileObj, Object stateObj, boolean animate) {
@@ -153,6 +246,7 @@ final class TileView extends LinearLayout {
         float targetRadius;
         int targetRipple;
         int badgeColor;
+        int strokeColor;
 
         if (state == 2) {
             targetBg = Theme.ACCENT;
@@ -161,13 +255,15 @@ final class TileView extends LinearLayout {
             targetRadius = Theme.dpf(getContext(), compact ? Theme.RADIUS_COMPACT_ON : Theme.RADIUS_WIDE_ON);
             targetRipple = Theme.RIPPLE_DARK;
             badgeColor = 0x00000000;
+            strokeColor = 0x33FFFFFF;
         } else if (state == 0) {
             targetBg = Theme.SURFACE_DIM;
             targetFg = Theme.ON_SURFACE_DIM;
             targetSub = Theme.ON_SURFACE_DIM;
             targetRadius = Theme.dpf(getContext(), compact ? Theme.RADIUS_COMPACT_OFF : Theme.RADIUS_WIDE_OFF);
             targetRipple = Theme.RIPPLE_LIGHT;
-            badgeColor = compact ? 0x00000000 : 0xFF222929;
+            badgeColor = compact ? 0x00000000 : 0x55222A2A;
+            strokeColor = 0x12FFFFFF;
         } else {
             targetBg = Theme.SURFACE;
             targetFg = Theme.ON_SURFACE;
@@ -175,9 +271,11 @@ final class TileView extends LinearLayout {
             targetRadius = Theme.dpf(getContext(), compact ? Theme.RADIUS_COMPACT_OFF : Theme.RADIUS_WIDE_OFF);
             targetRipple = Theme.RIPPLE_LIGHT;
             badgeColor = compact ? 0x00000000 : Theme.SURFACE_ALT;
+            strokeColor = Theme.GLASS_BORDER;
         }
 
         iconBadgeBg.setColor(badgeColor);
+        bgDrawable.setStroke(Math.max(1, Theme.dp(getContext(), 0.8f)), strokeColor);
         iconView.setColorFilter(targetFg, PorterDuff.Mode.SRC_IN);
 
         if (!compact && labelView != null && subView != null) {
@@ -207,13 +305,13 @@ final class TileView extends LinearLayout {
 
     private void popBounce() {
         animate().cancel();
-        setScaleX(0.93f);
-        setScaleY(0.93f);
+        setScaleX(0.92f);
+        setScaleY(0.92f);
         animate()
             .scaleX(1f)
             .scaleY(1f)
             .setDuration(260)
-            .setInterpolator(new OvershootInterpolator(1.8f))
+            .setInterpolator(new OvershootInterpolator(1.85f))
             .start();
     }
 
@@ -275,6 +373,16 @@ final class TileView extends LinearLayout {
         } catch (Throwable t) {
             XposedBridge.log("AOSPQS tile " + methodName + " error: " + t);
         }
+    }
+
+    private static FrameLayout miniChip(Context c, int iconKind, int bgColor, OnClickListener click) {
+        FrameLayout f = new FrameLayout(c);
+        f.setBackground(Theme.rippleRounded(c, bgColor, 14, Theme.RIPPLE_LIGHT));
+        ImageView iv = new ImageView(c);
+        iv.setImageDrawable(Icons.make(c, iconKind, 0xFFFFFFFF, 12));
+        f.addView(iv, new LayoutParams(Theme.dp(c, 12), Theme.dp(c, 12), Gravity.CENTER));
+        f.setOnClickListener(click);
+        return f;
     }
 
     private static Object safeField(Object obj, String name) {

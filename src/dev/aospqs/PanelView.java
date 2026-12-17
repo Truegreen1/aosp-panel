@@ -2,8 +2,17 @@ package dev.aospqs;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.PorterDuff;
+import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -18,25 +27,24 @@ import de.robv.android.xposed.XposedHelpers;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * Android 16 QPR1 / Material 3 Expressive Quick Settings panel.
- * Features a hybrid 2-wide / (1+1+wide) / 4-compact tile grid,
- * staggered overshoot entrance animations, and ancestor touch locking for scrolling.
+ * Translucent Material 3 Expressive Quick Settings panel sitting directly over
+ * One UI 9's live blurred Quick Panel backdrop, with a persistent layout editor.
  */
-final class PanelView extends LinearLayout {
+final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     interface ModeListener {
         void onModeChanged(boolean samsungStock);
     }
 
-    // Priority ordering tuned to the Expressive layout:
-    // [0,1] = wide row 0 (Internet, Bluetooth)
-    // [2,3] = compact slots row 1 (Mobile data / Dark mode, Flashlight)
-    // [4]   = wide slot row 1 (DND / Modes)
-    // [5+]  = 4-column compact icon grid
-    private static final List<String> PRIORITY_SPECS = Arrays.asList(
+    private static final String PREFS_NAME = "aospqs_layout";
+    private static final String PREF_ITEMS = "items_v1";
+
+    private static final List<String> DEFAULT_PRIORITY = Arrays.asList(
         "wifi", "internet",
         "bt", "bluetooth",
         "darkmode", "ui_mode_night", "cell", "mobiledata",
@@ -46,36 +54,63 @@ final class PanelView extends LinearLayout {
         "hotspot", "location", "nfc", "cast", "screenrecord", "sound", "mute"
     );
 
+    static final class LayoutItem {
+        final String spec;
+        boolean compact;
+
+        LayoutItem(String spec, boolean compact) {
+            this.spec = spec;
+            this.compact = compact;
+        }
+    }
+
     private final Context ctx;
     private final ModeListener modeListener;
+    private final SharedPreferences prefs;
+
     private final LinearLayout headerRow;
-    private final LinearLayout bodyContent;
+    private final LinearLayout normalHeaderRight;
+    private final LinearLayout editHeaderRight;
+    private final TextView editTitle;
+    private final View clockCol;
     private final QsScrollView scroller;
+    private final LinearLayout bodyContent;
     private final BrightnessBar brightnessBar;
     private final MediaCard mediaCard;
     private final LinearLayout gridContainer;
+    private final LinearLayout availableSection;
+    private final LinearLayout availableGrid;
     private final TextView modeChip;
-    private final View settingsBtn;
-    private final View powerBtn;
-    private final View clockCol;
     private final View handleView;
+    private final GradientDrawable backdrop;
 
     private final Map<String, TileView> tileViews = new HashMap<String, TileView>();
-    private final List<String> renderedOrder = new ArrayList<String>();
+    private final Map<String, Object> latestTiles = new HashMap<String, Object>();
+    private final List<LayoutItem> activeLayout = new ArrayList<LayoutItem>();
+    private String lastLayoutSig = "";
     private boolean samsungMode = false;
+    private boolean editMode = false;
 
     PanelView(final Context c, ModeListener listener) {
         super(c);
         this.ctx = c;
         this.modeListener = listener;
+        this.prefs = c.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+
         setOrientation(VERTICAL);
         setClickable(true);
-        setBackgroundColor(Theme.SCRIM);
+
+        // Subtle translucent tint so Samsung's live One UI 9 Quick Panel blur shines right through
+        backdrop = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[] { 0x440B1010, 0x160B1010, 0x360B1010 }
+        );
+        setBackground(backdrop);
 
         int topPad = Theme.statusBarHeight(c) + Theme.dp(c, 4);
         setPadding(Theme.dp(c, 16), topPad, Theme.dp(c, 16), Theme.dp(c, 8));
 
-        // 1. Header: Clock + Date | Settings | Power | Stock/AOSP toggle
+        // 1. Header
         headerRow = new LinearLayout(c);
         headerRow.setOrientation(HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -98,17 +133,41 @@ final class PanelView extends LinearLayout {
         clockCol = cc;
         headerRow.addView(clockCol, new LayoutParams(0, -2, 1f));
 
-        settingsBtn = headerIconBtn(c, Icons.SETTINGS, new OnClickListener() {
+        editTitle = new TextView(c);
+        editTitle.setText("Edit layout");
+        editTitle.setTypeface(Theme.FONT_MEDIUM);
+        editTitle.setTextSize(20f);
+        editTitle.setTextColor(Theme.ON_SURFACE);
+        editTitle.setVisibility(View.GONE);
+        headerRow.addView(editTitle, new LayoutParams(0, -2, 1f));
+
+        // Normal header buttons: Edit | Settings | Power | Stock
+        normalHeaderRight = new LinearLayout(c);
+        normalHeaderRight.setOrientation(HORIZONTAL);
+        normalHeaderRight.setGravity(Gravity.CENTER_VERTICAL);
+
+        View editBtn = headerIconBtn(c, Icons.EDIT, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                setEditMode(true);
+            }
+        });
+        LayoutParams editLp = new LayoutParams(Theme.dp(c, 36), Theme.dp(c, 36));
+        editLp.rightMargin = Theme.dp(c, 6);
+        normalHeaderRight.addView(editBtn, editLp);
+
+        View settingsBtn = headerIconBtn(c, Icons.SETTINGS, new OnClickListener() {
             @Override
             public void onClick(View v) {
                 openSettings();
             }
         });
-        LayoutParams iconLp = new LayoutParams(Theme.dp(c, 36), Theme.dp(c, 36));
-        iconLp.rightMargin = Theme.dp(c, 6);
-        headerRow.addView(settingsBtn, iconLp);
+        LayoutParams setLp = new LayoutParams(Theme.dp(c, 36), Theme.dp(c, 36));
+        setLp.rightMargin = Theme.dp(c, 6);
+        normalHeaderRight.addView(settingsBtn, setLp);
 
-        powerBtn = headerIconBtn(c, Icons.POWER, new OnClickListener() {
+        View powerBtn = headerIconBtn(c, Icons.POWER, new OnClickListener() {
             @Override
             public void onClick(View v) {
                 openPowerMenu();
@@ -116,7 +175,7 @@ final class PanelView extends LinearLayout {
         });
         LayoutParams pwrLp = new LayoutParams(Theme.dp(c, 36), Theme.dp(c, 36));
         pwrLp.rightMargin = Theme.dp(c, 8);
-        headerRow.addView(powerBtn, pwrLp);
+        normalHeaderRight.addView(powerBtn, pwrLp);
 
         modeChip = new TextView(c);
         modeChip.setText("Stock");
@@ -124,8 +183,8 @@ final class PanelView extends LinearLayout {
         modeChip.setTextSize(12f);
         modeChip.setTextColor(Theme.ON_SURFACE);
         modeChip.setGravity(Gravity.CENTER);
-        modeChip.setPadding(Theme.dp(c, 13), 0, Theme.dp(c, 13), 0);
-        modeChip.setBackground(Theme.rippleRounded(c, Theme.SURFACE_ALT, Theme.RADIUS_CHIP, Theme.RIPPLE_LIGHT));
+        modeChip.setPadding(Theme.dp(c, 12), 0, Theme.dp(c, 12), 0);
+        modeChip.setBackground(Theme.rippleGlass(c, Theme.SURFACE_ALT, Theme.RADIUS_CHIP, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
         Theme.attachPressScale(modeChip, 0.93f);
         modeChip.setOnClickListener(new OnClickListener() {
             @Override
@@ -133,19 +192,65 @@ final class PanelView extends LinearLayout {
                 setSamsungMode(!samsungMode);
             }
         });
-        headerRow.addView(modeChip, new LayoutParams(-2, Theme.dp(c, 34)));
+        normalHeaderRight.addView(modeChip, new LayoutParams(-2, Theme.dp(c, 34)));
+        headerRow.addView(normalHeaderRight, new LayoutParams(-2, -2));
+
+        // Edit header buttons: Reset | Done
+        editHeaderRight = new LinearLayout(c);
+        editHeaderRight.setOrientation(HORIZONTAL);
+        editHeaderRight.setGravity(Gravity.CENTER_VERTICAL);
+        editHeaderRight.setVisibility(View.GONE);
+
+        TextView resetChip = new TextView(c);
+        resetChip.setText("Reset");
+        resetChip.setTypeface(Theme.FONT_MEDIUM);
+        resetChip.setTextSize(12.5f);
+        resetChip.setTextColor(Theme.ON_SURFACE);
+        resetChip.setGravity(Gravity.CENTER);
+        resetChip.setPadding(Theme.dp(c, 14), 0, Theme.dp(c, 14), 0);
+        resetChip.setBackground(Theme.rippleGlass(c, Theme.SURFACE_ALT, Theme.RADIUS_CHIP, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
+        Theme.attachPressScale(resetChip, 0.93f);
+        resetChip.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                resetLayoutToDefault();
+            }
+        });
+        LayoutParams rstLp = new LayoutParams(-2, Theme.dp(c, 34));
+        rstLp.rightMargin = Theme.dp(c, 8);
+        editHeaderRight.addView(resetChip, rstLp);
+
+        TextView doneChip = new TextView(c);
+        doneChip.setText("Done");
+        doneChip.setTypeface(Theme.FONT_MEDIUM);
+        doneChip.setTextSize(12.5f);
+        doneChip.setTextColor(Theme.ON_ACCENT);
+        doneChip.setGravity(Gravity.CENTER);
+        doneChip.setPadding(Theme.dp(c, 16), 0, Theme.dp(c, 16), 0);
+        doneChip.setBackground(Theme.rippleRounded(c, Theme.ACCENT, Theme.RADIUS_CHIP, Theme.RIPPLE_DARK));
+        Theme.attachPressScale(doneChip, 0.93f);
+        doneChip.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                setEditMode(false);
+            }
+        });
+        editHeaderRight.addView(doneChip, new LayoutParams(-2, Theme.dp(c, 34)));
+        headerRow.addView(editHeaderRight, new LayoutParams(-2, -2));
 
         LayoutParams headerLp = new LayoutParams(-1, -2);
         headerLp.bottomMargin = Theme.dp(c, 14);
         addView(headerRow, headerLp);
 
-        // 2. Scrollable Expressive body
+        // 2. Scrollable body
         scroller = new QsScrollView(c);
         scroller.setVerticalScrollBarEnabled(false);
         scroller.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
         scroller.setFillViewport(false);
         scroller.setClipToPadding(false);
-        scroller.setPadding(0, 0, 0, Theme.dp(c, 20));
+        scroller.setPadding(0, 0, 0, Theme.dp(c, 22));
 
         bodyContent = new LinearLayout(c);
         bodyContent.setOrientation(VERTICAL);
@@ -158,6 +263,27 @@ final class PanelView extends LinearLayout {
         gridContainer = new LinearLayout(c);
         gridContainer.setOrientation(VERTICAL);
         bodyContent.addView(gridContainer, new LayoutParams(-1, -2));
+
+        // Edit-only "Tap to add" tray for unused Samsung tiles
+        availableSection = new LinearLayout(c);
+        availableSection.setOrientation(VERTICAL);
+        availableSection.setVisibility(View.GONE);
+        LayoutParams avSecLp = new LayoutParams(-1, -2);
+        avSecLp.topMargin = Theme.dp(c, 18);
+
+        TextView avHint = new TextView(c);
+        avHint.setText("Tap tile above to resize  ·  Tap below to add");
+        avHint.setTypeface(Theme.FONT_MEDIUM);
+        avHint.setTextSize(11.5f);
+        avHint.setTextColor(Theme.ON_SURFACE_MUTED);
+        avHint.setPadding(Theme.dp(c, 4), 0, 0, Theme.dp(c, 10));
+        availableSection.addView(avHint, new LayoutParams(-1, -2));
+
+        availableGrid = new LinearLayout(c);
+        availableGrid.setOrientation(VERTICAL);
+        availableSection.addView(availableGrid, new LayoutParams(-1, -2));
+
+        bodyContent.addView(availableSection, avSecLp);
 
         mediaCard = new MediaCard(c);
         LayoutParams mediaLp = new LayoutParams(-1, -2);
@@ -172,7 +298,7 @@ final class PanelView extends LinearLayout {
         footer.setGravity(Gravity.CENTER);
         footer.setPadding(0, Theme.dp(c, 8), 0, Theme.dp(c, 4));
         handleView = new View(c);
-        handleView.setBackground(Theme.rounded(c, 0x4DEAF0EF, 2));
+        handleView.setBackground(Theme.rounded(c, 0x66EAF0EF, 2));
         footer.addView(handleView, new LayoutParams(Theme.dp(c, 36), Theme.dp(c, 4)));
         addView(footer, new LayoutParams(-1, -2));
     }
@@ -182,25 +308,46 @@ final class PanelView extends LinearLayout {
     }
 
     private void setSamsungMode(boolean enabled) {
+        if (enabled && editMode) setEditMode(false);
         samsungMode = enabled;
-        setBackgroundColor(enabled ? 0x00000000 : Theme.SCRIM);
+        setBackground(enabled ? null : backdrop);
         setClickable(!enabled);
         headerRow.setGravity(enabled ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
         clockCol.setVisibility(enabled ? View.GONE : View.VISIBLE);
-        settingsBtn.setVisibility(enabled ? View.GONE : View.VISIBLE);
-        powerBtn.setVisibility(enabled ? View.GONE : View.VISIBLE);
+        normalHeaderRight.setVisibility(View.VISIBLE);
+        for (int i = 0; i < normalHeaderRight.getChildCount(); i++) {
+            View child = normalHeaderRight.getChildAt(i);
+            if (child != modeChip) child.setVisibility(enabled ? View.GONE : View.VISIBLE);
+        }
         scroller.setVisibility(enabled ? View.GONE : View.VISIBLE);
         handleView.setVisibility(enabled ? View.GONE : View.VISIBLE);
         modeChip.setText(enabled ? "AOSP" : "Stock");
-        modeChip.setBackground(Theme.rippleRounded(
-            ctx,
-            enabled ? Theme.ACCENT : Theme.SURFACE_ALT,
-            Theme.RADIUS_CHIP,
-            enabled ? Theme.RIPPLE_DARK : Theme.RIPPLE_LIGHT
-        ));
+        modeChip.setBackground(enabled
+            ? Theme.rippleRounded(ctx, Theme.ACCENT, Theme.RADIUS_CHIP, Theme.RIPPLE_DARK)
+            : Theme.rippleGlass(ctx, Theme.SURFACE_ALT, Theme.RADIUS_CHIP, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
         modeChip.setTextColor(enabled ? Theme.ON_ACCENT : Theme.ON_SURFACE);
 
         if (modeListener != null) modeListener.onModeChanged(enabled);
+    }
+
+    private void setEditMode(boolean enable) {
+        if (editMode == enable) return;
+        editMode = enable;
+
+        clockCol.setVisibility(enable ? View.GONE : View.VISIBLE);
+        normalHeaderRight.setVisibility(enable ? View.GONE : View.VISIBLE);
+        editTitle.setVisibility(enable ? View.VISIBLE : View.GONE);
+        editHeaderRight.setVisibility(enable ? View.VISIBLE : View.GONE);
+        brightnessBar.setVisibility(enable ? View.GONE : View.VISIBLE);
+        mediaCard.setVisibility(enable ? View.GONE : (mediaCard.getTag() != null ? View.VISIBLE : mediaCard.getVisibility()));
+        availableSection.setVisibility(enable ? View.VISIBLE : View.GONE);
+
+        rebuildAll(true);
+        if (enable) {
+            renderAvailablePool();
+        } else {
+            mediaCard.refreshSessions();
+        }
     }
 
     void onPanelActivated() {
@@ -219,6 +366,7 @@ final class PanelView extends LinearLayout {
             mediaCard.refreshSessions();
             animateOpen();
         } else if (!visible) {
+            if (editMode) setEditMode(false);
             animate().cancel();
             setVisibility(View.INVISIBLE);
             setAlpha(1f);
@@ -226,139 +374,303 @@ final class PanelView extends LinearLayout {
         }
     }
 
-    /**
-     * Staggered Expressive overshoot drop-in so pulling down feels alive and bouncy.
-     */
     private void animateOpen() {
         animate().cancel();
         setAlpha(0f);
         setVisibility(View.VISIBLE);
-        animate().alpha(1f).setDuration(170).start();
+        animate().alpha(1f).setDuration(160).start();
 
-        Theme.overshootIn(headerRow, 0, 300, 18);
-        Theme.overshootIn(brightnessBar, 30, 320, 22);
+        Theme.overshootIn(headerRow, 0, 290, 16);
+        Theme.overshootIn(brightnessBar, 28, 310, 20);
 
-        long delay = 60;
+        long delay = 56;
         for (int i = 0; i < gridContainer.getChildCount(); i++) {
-            View row = gridContainer.getChildAt(i);
-            Theme.overshootIn(row, delay, 340, 24);
-            delay += 26;
+            Theme.overshootIn(gridContainer.getChildAt(i), delay, 330, 22);
+            delay += 24;
         }
         if (mediaCard.getVisibility() == View.VISIBLE) {
-            Theme.overshootIn(mediaCard, delay, 360, 22);
+            Theme.overshootIn(mediaCard, delay, 360, 20);
         }
     }
 
     void updateTiles(Map<String, Object> tilesSnapshot, boolean animate) {
-        List<String> validSpecs = new ArrayList<String>();
-        Map<String, Object> stateMap = new HashMap<String, Object>();
-
+        latestTiles.clear();
         for (Map.Entry<String, Object> entry : tilesSnapshot.entrySet()) {
-            String spec = entry.getKey();
-            Object tile = entry.getValue();
             try {
-                Object state = XposedHelpers.callMethod(tile, "getState");
+                Object state = XposedHelpers.callMethod(entry.getValue(), "getState");
                 Object label = safeField(state, "label");
                 if (label != null && label.toString().trim().length() > 0) {
-                    validSpecs.add(spec);
-                    stateMap.put(spec, state);
+                    latestTiles.put(entry.getKey(), entry.getValue());
                 }
             } catch (Throwable ignored) {}
         }
 
-        List<String> ordered = sortByPriority(validSpecs);
-        boolean orderChanged = !ordered.equals(renderedOrder);
-
-        if (orderChanged) {
-            rebuildExpressiveGrid(ordered);
-            renderedOrder.clear();
-            renderedOrder.addAll(ordered);
+        if (activeLayout.isEmpty()) {
+            loadOrInitLayout();
         }
 
-        for (String spec : ordered) {
-            TileView tv = tileViews.get(spec);
-            Object tile = tilesSnapshot.get(spec);
-            Object state = stateMap.get(spec);
-            if (tv != null && tile != null && state != null) {
-                tv.bind(tile, state, animate && !orderChanged);
+        String sig = buildLayoutSig();
+        if (!sig.equals(lastLayoutSig)) {
+            rebuildAll(false);
+            lastLayoutSig = sig;
+        } else {
+            bindVisibleTiles(animate);
+        }
+
+        if (editMode) renderAvailablePool();
+    }
+
+    private void loadOrInitLayout() {
+        activeLayout.clear();
+        String saved = prefs.getString(PREF_ITEMS, null);
+        if (saved != null && saved.trim().length() > 0) {
+            for (String token : saved.split(",")) {
+                int sep = token.lastIndexOf(':');
+                if (sep <= 0) continue;
+                String spec = token.substring(0, sep);
+                boolean compact = "c".equals(token.substring(sep + 1));
+                activeLayout.add(new LayoutItem(spec, compact));
+            }
+        }
+        if (activeLayout.isEmpty()) {
+            initDefaultLayout();
+        }
+    }
+
+    private void initDefaultLayout() {
+        activeLayout.clear();
+        List<String> sorted = sortByPriority(new ArrayList<String>(latestTiles.keySet()));
+        for (int i = 0; i < sorted.size(); i++) {
+            // Row 0: [wide, wide] | Row 1: [compact, compact, wide] | Row 2+: [compact...]
+            boolean compact = !(i == 0 || i == 1 || i == 4);
+            activeLayout.add(new LayoutItem(sorted.get(i), compact));
+        }
+    }
+
+    private void resetLayoutToDefault() {
+        prefs.edit().remove(PREF_ITEMS).apply();
+        initDefaultLayout();
+        saveLayout();
+        rebuildAll(true);
+        renderAvailablePool();
+    }
+
+    private void saveLayout() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < activeLayout.size(); i++) {
+            if (i > 0) sb.append(',');
+            LayoutItem it = activeLayout.get(i);
+            sb.append(it.spec).append(':').append(it.compact ? 'c' : 'w');
+        }
+        prefs.edit().putString(PREF_ITEMS, sb.toString()).apply();
+        lastLayoutSig = buildLayoutSig();
+    }
+
+    private String buildLayoutSig() {
+        StringBuilder sb = new StringBuilder();
+        for (LayoutItem it : activeLayout) {
+            if (!latestTiles.containsKey(it.spec)) continue;
+            sb.append(it.spec).append(it.compact ? 'c' : 'w').append('|');
+        }
+        return sb.toString();
+    }
+
+    // --- TileView.EditCallbacks ---
+    @Override
+    public void onRemove(String spec) {
+        for (int i = 0; i < activeLayout.size(); i++) {
+            if (activeLayout.get(i).spec.equals(spec)) {
+                activeLayout.remove(i);
+                break;
+            }
+        }
+        saveLayout();
+        rebuildAll(false);
+        renderAvailablePool();
+    }
+
+    @Override
+    public void onMove(String spec, int delta) {
+        int idx = -1;
+        for (int i = 0; i < activeLayout.size(); i++) {
+            if (activeLayout.get(i).spec.equals(spec)) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) return;
+        int target = idx + delta;
+        if (target < 0 || target >= activeLayout.size()) return;
+        LayoutItem moving = activeLayout.remove(idx);
+        activeLayout.add(target, moving);
+        saveLayout();
+        rebuildAll(false);
+    }
+
+    @Override
+    public void onToggleSize(String spec) {
+        for (LayoutItem it : activeLayout) {
+            if (it.spec.equals(spec)) {
+                it.compact = !it.compact;
+                break;
+            }
+        }
+        saveLayout();
+        rebuildAll(false);
+    }
+
+    /**
+     * Packs active tiles cleanly into 4-column rows (wide = 2 units, compact = 1 unit).
+     */
+    private void rebuildAll(boolean bounce) {
+        gridContainer.removeAllViews();
+        int gap = Theme.dp(ctx, 5);
+        int rowH = Theme.dp(ctx, 64);
+
+        LinearLayout row = null;
+        int used = 0;
+        for (LayoutItem item : activeLayout) {
+            if (!latestTiles.containsKey(item.spec)) continue;
+            int span = item.compact ? 1 : 2;
+            if (row == null || used + span > 4) {
+                if (row != null && used < 4) {
+                    row.addView(new View(ctx), new LayoutParams(0, rowH, 4 - used));
+                }
+                row = newRow();
+                addRow(row, gap);
+                used = 0;
+            }
+            TileView tv = getOrCreateTile(item.spec, item.compact);
+            tv.setEditing(editMode);
+            LayoutParams lp = new LayoutParams(0, rowH, span);
+            lp.setMargins(used == 0 ? 0 : gap, 0, used + span == 4 ? 0 : gap, 0);
+            row.addView(tv, lp);
+            used += span;
+            if (bounce) {
+                Theme.overshootIn(tv, 0, 260, 12);
+            }
+        }
+        if (row != null && used < 4) {
+            row.addView(new View(ctx), new LayoutParams(0, rowH, 4 - used));
+        }
+
+        bindVisibleTiles(false);
+    }
+
+    private void bindVisibleTiles(boolean animate) {
+        for (LayoutItem item : activeLayout) {
+            Object tile = latestTiles.get(item.spec);
+            TileView tv = tileViews.get(item.spec);
+            if (tile != null && tv != null) {
+                try {
+                    Object state = XposedHelpers.callMethod(tile, "getState");
+                    tv.bind(tile, state, animate);
+                } catch (Throwable ignored) {}
             }
         }
     }
 
-    /**
-     * Builds the Android 16 QPR1 Expressive grid:
-     * - Row 0: [wide] [wide]
-     * - Row 1: [1x1] [1x1] [wide]
-     * - Row 2+: [1x1] [1x1] [1x1] [1x1]
-     */
-    private void rebuildExpressiveGrid(List<String> specs) {
-        gridContainer.removeAllViews();
-        int n = specs.size();
-        if (n == 0) return;
+    private void renderAvailablePool() {
+        availableGrid.removeAllViews();
+        Set<String> inUse = new HashSet<String>();
+        for (LayoutItem it : activeLayout) inUse.add(it.spec);
 
-        int gap = Theme.dp(ctx, 5);
-        int idx = 0;
-
-        // Row 0: up to 2 wide tiles
-        if (idx < n) {
-            LinearLayout row = newRow();
-            int end = Math.min(n, idx + 2);
-            for (int i = idx; i < end; i++) {
-                TileView tv = getOrCreateTile(specs.get(i), false);
-                LayoutParams lp = new LayoutParams(0, Theme.dp(ctx, 64), 2f);
-                lp.setMargins(i == idx ? 0 : gap, 0, i == end - 1 ? 0 : gap, 0);
-                row.addView(tv, lp);
-            }
-            if (end - idx == 1) {
-                row.addView(new View(ctx), new LayoutParams(0, Theme.dp(ctx, 64), 2f));
-            }
-            addRow(row, gap);
-            idx = end;
+        List<String> pool = new ArrayList<String>();
+        for (String spec : latestTiles.keySet()) {
+            if (!inUse.contains(spec)) pool.add(spec);
         }
 
-        // Row 1: [compact] [compact] [wide]
-        if (idx < n) {
-            LinearLayout row = newRow();
-            int remaining = n - idx;
-            int rowH = Theme.dp(ctx, 64);
-
-            if (remaining >= 3) {
-                TileView c1 = getOrCreateTile(specs.get(idx++), true);
-                LayoutParams lp1 = new LayoutParams(0, rowH, 1f);
-                lp1.setMargins(0, 0, gap, 0);
-                row.addView(c1, lp1);
-
-                TileView c2 = getOrCreateTile(specs.get(idx++), true);
-                LayoutParams lp2 = new LayoutParams(0, rowH, 1f);
-                lp2.setMargins(gap, 0, gap, 0);
-                row.addView(c2, lp2);
-
-                TileView w = getOrCreateTile(specs.get(idx++), false);
-                LayoutParams lpw = new LayoutParams(0, rowH, 2f);
-                lpw.setMargins(gap, 0, 0, 0);
-                row.addView(w, lpw);
-
-                addRow(row, gap);
-            }
+        if (pool.isEmpty()) {
+            TextView empty = new TextView(ctx);
+            empty.setText("All available tiles are in your panel.");
+            empty.setTextSize(12.5f);
+            empty.setTextColor(Theme.ON_SURFACE_MUTED);
+            empty.setPadding(Theme.dp(ctx, 4), Theme.dp(ctx, 6), 0, Theme.dp(ctx, 6));
+            availableGrid.addView(empty);
+            return;
         }
 
-        // Row 2+: 4-column compact Expressive icon tiles
-        while (idx < n) {
-            LinearLayout row = newRow();
-            int rowH = Theme.dp(ctx, 62);
-            for (int col = 0; col < 4; col++) {
-                View cell;
-                if (idx < n) {
-                    cell = getOrCreateTile(specs.get(idx++), true);
-                } else {
-                    cell = new View(ctx);
+        int gap = Theme.dp(ctx, 4);
+        LinearLayout row = null;
+        for (int i = 0; i < pool.size(); i++) {
+            if (i % 2 == 0) {
+                row = newRow();
+                LayoutParams rlp = new LayoutParams(-1, -2);
+                rlp.bottomMargin = gap * 2;
+                availableGrid.addView(row, rlp);
+            }
+            final String spec = pool.get(i);
+            Object tile = latestTiles.get(spec);
+            View chip = createAvailableChip(spec, tile);
+            LayoutParams lp = new LayoutParams(0, Theme.dp(ctx, 50), 1f);
+            lp.setMargins(i % 2 == 0 ? 0 : gap, 0, i % 2 == 0 ? gap : 0, 0);
+            row.addView(chip, lp);
+        }
+        if (pool.size() % 2 == 1 && row != null) {
+            row.addView(new View(ctx), new LayoutParams(0, Theme.dp(ctx, 50), 1f));
+        }
+    }
+
+    private View createAvailableChip(final String spec, Object tile) {
+        LinearLayout chip = new LinearLayout(ctx);
+        chip.setOrientation(HORIZONTAL);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setPadding(Theme.dp(ctx, 12), 0, Theme.dp(ctx, 10), 0);
+        chip.setBackground(Theme.rippleGlass(ctx, Theme.SURFACE, 22, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
+
+        CharSequence label = spec;
+        try {
+            Object state = XposedHelpers.callMethod(tile, "getState");
+            Object lbl = safeField(state, "label");
+            if (lbl != null) label = lbl.toString();
+
+            Object supplier = safeField(state, "iconSupplier");
+            Object icon = supplier == null ? null : XposedHelpers.callMethod(supplier, "get");
+            if (icon == null) icon = safeField(state, "icon");
+            if (icon != null) {
+                Drawable d = (Drawable) XposedHelpers.callMethod(icon, "getDrawable", ctx);
+                if (d != null) {
+                    int size = Theme.dp(ctx, 18);
+                    Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                    Rect old = d.copyBounds();
+                    d.setBounds(0, 0, size, size);
+                    d.draw(new Canvas(bmp));
+                    d.setBounds(old);
+                    ImageView iv = new ImageView(ctx);
+                    iv.setImageBitmap(bmp);
+                    iv.setColorFilter(Theme.ON_SURFACE, PorterDuff.Mode.SRC_IN);
+                    LayoutParams ilp = new LayoutParams(size, size);
+                    ilp.rightMargin = Theme.dp(ctx, 8);
+                    chip.addView(iv, ilp);
                 }
-                LayoutParams lp = new LayoutParams(0, rowH, 1f);
-                lp.setMargins(col == 0 ? 0 : gap, 0, col == 3 ? 0 : gap, 0);
-                row.addView(cell, lp);
             }
-            addRow(row, gap);
-        }
+        } catch (Throwable ignored) {}
+
+        TextView tv = new TextView(ctx);
+        tv.setText(label);
+        tv.setTypeface(Theme.FONT_MEDIUM);
+        tv.setTextSize(12.5f);
+        tv.setTextColor(Theme.ON_SURFACE);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        chip.addView(tv, new LayoutParams(0, -2, 1f));
+
+        ImageView plus = new ImageView(ctx);
+        plus.setImageDrawable(Icons.make(ctx, Icons.PLUS, Theme.ACCENT, 16));
+        chip.addView(plus, new LayoutParams(Theme.dp(ctx, 16), Theme.dp(ctx, 16)));
+
+        Theme.attachPressScale(chip, 0.94f);
+        chip.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                activeLayout.add(new LayoutItem(spec, true));
+                saveLayout();
+                rebuildAll(false);
+                renderAvailablePool();
+            }
+        });
+        return chip;
     }
 
     private LinearLayout newRow() {
@@ -378,7 +690,7 @@ final class PanelView extends LinearLayout {
     private TileView getOrCreateTile(String spec, boolean compact) {
         TileView tv = tileViews.get(spec);
         if (tv == null || tv.isCompact() != compact) {
-            tv = new TileView(ctx, compact);
+            tv = new TileView(ctx, spec, compact, this);
             tileViews.put(spec, tv);
         } else if (tv.getParent() instanceof LinearLayout) {
             ((LinearLayout) tv.getParent()).removeView(tv);
@@ -389,8 +701,7 @@ final class PanelView extends LinearLayout {
     private static List<String> sortByPriority(List<String> specs) {
         List<String> result = new ArrayList<String>();
         List<String> remaining = new ArrayList<String>(specs);
-
-        for (String key : PRIORITY_SPECS) {
+        for (String key : DEFAULT_PRIORITY) {
             for (int i = remaining.size() - 1; i >= 0; i--) {
                 String spec = remaining.get(i);
                 if (spec.toLowerCase().contains(key)) {
@@ -429,7 +740,7 @@ final class PanelView extends LinearLayout {
 
     private static FrameLayout headerIconBtn(Context c, int iconKind, OnClickListener click) {
         FrameLayout btn = new FrameLayout(c);
-        btn.setBackground(Theme.rippleRounded(c, Theme.SURFACE_ALT, 18, Theme.RIPPLE_LIGHT));
+        btn.setBackground(Theme.rippleGlass(c, Theme.SURFACE_ALT, 18, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
         ImageView iv = new ImageView(c);
         iv.setImageDrawable(Icons.make(c, iconKind, Theme.ON_SURFACE, 18));
         btn.addView(iv, new FrameLayout.LayoutParams(Theme.dp(c, 18), Theme.dp(c, 18), Gravity.CENTER));
@@ -447,9 +758,6 @@ final class PanelView extends LinearLayout {
         }
     }
 
-    /**
-     * ScrollView that locks all ancestor ViewParents when vertical scrolling is available.
-     */
     private static final class QsScrollView extends ScrollView {
         private final int touchSlop;
         private float downY;
