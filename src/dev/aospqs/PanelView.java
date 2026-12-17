@@ -135,7 +135,8 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
 
         setOrientation(VERTICAL);
         setClickable(true);
-        setClipChildren(false);
+        setClipChildren(true);
+        setClipToPadding(true);
         rebuildBackdrop();
 
         int topPad = Theme.statusBarHeight(c) + Theme.dp(c, 4);
@@ -276,8 +277,9 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         });
         editTopBar.addView(removeBtn, new LayoutParams(-2, Theme.dp(c, 34)));
 
+        editTopBar.setElevation(Theme.dpf(c, 4));
         LayoutParams etbLp = new LayoutParams(-1, -2);
-        etbLp.bottomMargin = Theme.dp(c, 10);
+        etbLp.bottomMargin = Theme.dp(c, 6);
         addView(editTopBar, etbLp);
 
         // 1C. Edit Mode Title Block ("Edit tiles" + subtitle)
@@ -299,20 +301,21 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         editSubtitle.setTextSize(13f);
         editSubtitle.setTextColor(Theme.ON_SURFACE_MUTED);
         editTitleBlock.addView(editSubtitle, new LayoutParams(-2, -2));
-        addView(editTitleBlock, new LayoutParams(-1, -2));
 
-        // 2. Scrollable body
+        // 2. Scrollable body (clipped strictly below top bar so nothing bleeds over header)
         scroller = new QsScrollView(c);
         scroller.setVerticalScrollBarEnabled(false);
         scroller.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
         scroller.setFillViewport(false);
-        scroller.setClipToPadding(false);
-        scroller.setClipChildren(false);
-        scroller.setPadding(0, 0, 0, Theme.dp(c, 20));
+        scroller.setClipToPadding(true);
+        scroller.setClipChildren(true);
 
         bodyContent = new LinearLayout(c);
         bodyContent.setOrientation(VERTICAL);
-        bodyContent.setClipChildren(false);
+        bodyContent.setClipChildren(true);
+        bodyContent.setClipToPadding(true);
+        bodyContent.setPadding(0, 0, 0, Theme.dp(c, 28));
+        bodyContent.addView(editTitleBlock, new LayoutParams(-1, -2));
 
         brightnessBar = new BrightnessBar(c);
         LayoutParams brightLp = new LayoutParams(-1, -2);
@@ -490,6 +493,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         brightnessBar.setVisibility(enable ? View.GONE : View.VISIBLE);
         availableCard.setVisibility(enable ? View.VISIBLE : View.GONE);
 
+        scroller.scrollTo(0, 0);
         if (enable) {
             // Draw rounded accent frame around the active grid (exact A16 QPR1 look)
             GradientDrawable frameBg = Theme.glassRounded(
@@ -891,6 +895,8 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         circle.setBackground(Theme.rippleGlass(ctx, Theme.SURFACE_ALT, 28, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
 
         CharSequence label = prettifySpec(spec);
+        boolean iconAdded = false;
+        int iconSize = Theme.dp(ctx, 22);
         if (tile != null) {
             try {
                 Object state = XposedHelpers.callMethod(tile, "getState");
@@ -903,19 +909,24 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
                 if (icon != null) {
                     Drawable d = (Drawable) XposedHelpers.callMethod(icon, "getDrawable", ctx);
                     if (d != null) {
-                        int size = Theme.dp(ctx, 22);
-                        Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                        Bitmap bmp = Bitmap.createBitmap(iconSize, iconSize, Bitmap.Config.ARGB_8888);
                         Rect old = d.copyBounds();
-                        d.setBounds(0, 0, size, size);
+                        d.setBounds(0, 0, iconSize, iconSize);
                         d.draw(new Canvas(bmp));
                         d.setBounds(old);
                         ImageView iv = new ImageView(ctx);
                         iv.setImageBitmap(bmp);
                         iv.setColorFilter(Theme.ON_SURFACE, PorterDuff.Mode.SRC_IN);
-                        circle.addView(iv, new FrameLayout.LayoutParams(size, size, Gravity.CENTER));
+                        circle.addView(iv, new FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER));
+                        iconAdded = true;
                     }
                 }
             } catch (Throwable ignored) {}
+        }
+        if (!iconAdded) {
+            ImageView iv = new ImageView(ctx);
+            iv.setImageDrawable(Icons.makeForSpec(ctx, spec, Theme.ON_SURFACE, 22));
+            circle.addView(iv, new FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER));
         }
 
         circleWrap.addView(circle, new FrameLayout.LayoutParams(circleSize, circleSize, Gravity.CENTER));

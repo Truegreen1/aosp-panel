@@ -3,6 +3,7 @@ package dev.aospqs;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.PowerManager;
 import android.view.View;
 import android.view.ViewGroup;
@@ -19,13 +20,22 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * LSPosed entry point for AOSP QS (One UI 9).
- * Guards against Lock Screen / Keyguard / AOD so the panel never overlays the lock screen.
+ * Starts GONE and strictly checks KeyguardManager, PowerManager, and lock screen
+ * indicator views so the panel can never overlay the lock screen or AOD.
  */
 public class Main implements IXposedHookLoadPackage {
     private static final String SYSTEMUI_PKG = "com.android.systemui";
     private static final String QS_TILE_CLASS = "com.android.systemui.qs.tileimpl.QSTileImpl";
     private static final String QS_FACTORY_CLASS = "com.android.systemui.qs.tileimpl.QSFactoryImpl";
     private static final String SEC_QS_ROOT = "com.android.systemui.samsung.quicksetting.view.SecQSPanelComposeRoot";
+
+    private static final String[] KEYGUARD_VIEW_IDS = new String[] {
+        "keyguard_bottom_area",
+        "sec_keyguard_bottom_area",
+        "lock_icon_view",
+        "keyguard_indication_area",
+        "keyguard_status_view"
+    };
 
     private final Map<String, Object> tiles = Collections.synchronizedMap(new LinkedHashMap<String, Object>());
     private final Map<String, String> signatures = new ConcurrentHashMap<String, String>();
@@ -34,6 +44,8 @@ public class Main implements IXposedHookLoadPackage {
     private volatile Object qsFactory;
     private volatile PanelView panel;
     private View notificationStack;
+    private View[] keyguardViews;
+    private View cachedRootView;
     private KeyguardManager keyguardManager;
     private PowerManager powerManager;
     private float lastRootAlpha = -1f;
@@ -60,7 +72,7 @@ public class Main implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
         if (!SYSTEMUI_PKG.equals(lp.packageName)) return;
-        XposedBridge.log("AOSPQS 1.2 loaded");
+        XposedBridge.log("AOSPQS 1.3 loaded");
 
         XposedBridge.hookAllMethods(
             XposedHelpers.findClass(QS_TILE_CLASS, lp.classLoader),
@@ -147,16 +159,20 @@ public class Main implements IXposedHookLoadPackage {
         Context ctx = root.getContext();
         keyguardManager = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
         powerManager = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+        cachedRootView = null;
+        keyguardViews = null;
 
         lastRootAlpha = -1f;
         lastVisible = false;
         panel = new PanelView(ctx, new PanelView.ModeListener() {
             @Override
             public void onModeChanged(boolean samsungStock) {
-                applyRootAlpha(root, samsungStock || tiles.isEmpty() || isLockedOrOff() ? 1f : 0f);
+                applyRootAlpha(root, samsungStock || tiles.isEmpty() || isLockedOrOff(root) ? 1f : 0f);
             }
         });
         panel.setQsFactory(qsFactory);
+        // CRITICAL: start GONE so we never flash over the lock screen on attach
+        panel.setVisibility(View.GONE);
 
         parent.addView(panel, new ViewGroup.LayoutParams(-1, -1));
         panel.onPanelActivated();
@@ -175,22 +191,31 @@ public class Main implements IXposedHookLoadPackage {
             }
         });
 
-        panel.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+        // Observe root's ViewTreeObserver so updates fire even while panel is GONE
+        root.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
             @Override
             public boolean onPreDraw() {
                 PanelView p = panel;
                 if (p == null) return true;
                 try {
-                    boolean lockedOrOff = isLockedOrOff();
+                    boolean lockedOrOff = isLockedOrOff(root);
                     boolean wantVisible = !lockedOrOff && isShown(root) && !notificationsShowing(root);
 
                     float targetAlpha = (p.isSamsungMode() || tiles.isEmpty() || lockedOrOff) ? 1f : 0f;
                     applyRootAlpha(root, targetAlpha);
 
-                    if (wantVisible != lastVisible) {
+                    if (lockedOrOff) {
+                        if (p.getVisibility() != View.GONE) {
+                            p.onPanelVisibilityChanged(false);
+                            p.setVisibility(View.GONE);
+                        }
+                        lastVisible = false;
+                    } else if (wantVisible != lastVisible) {
                         lastVisible = wantVisible;
                         p.onPanelVisibilityChanged(wantVisible);
-                        XposedBridge.log("AOSPQS visible=" + wantVisible + " locked=" + lockedOrOff);
+                        XposedBridge.log("AOSPQS visible=" + wantVisible + " locked=false");
+                    } else if (!wantVisible && p.getVisibility() == View.VISIBLE) {
+                        p.setVisibility(View.GONE);
                     }
                 } catch (Throwable t) {
                     XposedBridge.log(t);
@@ -199,14 +224,40 @@ public class Main implements IXposedHookLoadPackage {
             }
         });
 
-        XposedBridge.log("AOSPQS 1.2 panel attached, tiles=" + tiles.size());
+        XposedBridge.log("AOSPQS 1.3 panel attached, tiles=" + tiles.size());
     }
 
-    private boolean isLockedOrOff() {
+    private boolean isLockedOrOff(View root) {
         try {
             if (powerManager != null && !powerManager.isInteractive()) return true;
-            if (keyguardManager != null && keyguardManager.isKeyguardLocked()) return true;
+            if (keyguardManager != null) {
+                if (keyguardManager.isKeyguardLocked()) return true;
+                if (keyguardManager.inKeyguardRestrictedInputMode()) return true;
+                if (Build.VERSION.SDK_INT >= 22 && keyguardManager.isDeviceLocked()) return true;
+            }
+            if (isKeyguardViewVisible(root)) return true;
         } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private boolean isKeyguardViewVisible(View root) {
+        View rv = root.getRootView();
+        if (rv == null) return false;
+        if (rv != cachedRootView || keyguardViews == null) {
+            cachedRootView = rv;
+            keyguardViews = new View[KEYGUARD_VIEW_IDS.length];
+            for (int i = 0; i < KEYGUARD_VIEW_IDS.length; i++) {
+                int id = root.getResources().getIdentifier(KEYGUARD_VIEW_IDS[i], "id", SYSTEMUI_PKG);
+                if (id != 0) {
+                    keyguardViews[i] = rv.findViewById(id);
+                }
+            }
+        }
+        for (View kv : keyguardViews) {
+            if (kv != null && isShown(kv) && kv.getHeight() > 0 && kv.getGlobalVisibleRect(tmpRect)) {
+                return true;
+            }
+        }
         return false;
     }
 

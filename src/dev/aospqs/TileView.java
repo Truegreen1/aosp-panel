@@ -28,9 +28,10 @@ import java.lang.reflect.Method;
 
 /**
  * Android 16 QPR1 / Pixel OS Quick Settings tile.
- * In Edit Mode (matching real A16 QPR1):
- * - No colliding X badges!
- * - Tap a tile to SELECT it -> shows crisp accent border + right-edge pill resize handle.
+ * In Edit Mode:
+ * - Tap a tile to SELECT it -> shows accent border + right-edge pill resize handle.
+ * - PULL the right-edge pill handle right to expand (1x1 -> 2x1) or left to shorten (2x1 -> 1x1)
+ *   with live width stretch preview and spring-back (never toggles on accidental tap).
  * - Top header "Remove" button deletes the selected tile cleanly.
  * - Hold & drag any tile to reorder it live across the grid.
  */
@@ -134,45 +135,75 @@ final class TileView extends FrameLayout {
 
         addView(inner, new LayoutParams(-1, -1));
 
-        // ONLY shown when selected in Edit Mode — exact Android 16 QPR1 look!
+        // Real pull-to-expand / pull-to-shorten resize handle (ONLY shown when selected in Edit Mode)
         resizeHandle = new FrameLayout(c);
         resizePill = new View(c);
         resizePill.setBackground(Theme.rounded(c, Theme.ACCENT, 4));
-        resizeHandle.addView(resizePill, new LayoutParams(Theme.dp(c, 6), Theme.dp(c, 22), Gravity.CENTER));
+        resizeHandle.addView(resizePill, new LayoutParams(Theme.dp(c, 6), Theme.dp(c, 26), Gravity.CENTER));
         resizeHandle.setVisibility(View.GONE);
         resizeHandle.setOnTouchListener(new OnTouchListener() {
             float downX;
-            boolean triggered;
+            int startW;
+            boolean crossedThreshold;
+
             @Override
             public boolean onTouch(View v, MotionEvent e) {
                 int a = e.getActionMasked();
                 if (a == MotionEvent.ACTION_DOWN) {
                     downX = e.getRawX();
-                    triggered = false;
+                    startW = Math.max(1, TileView.this.getWidth());
+                    crossedThreshold = false;
                     Theme.lockAncestors(v, true);
+                    TileView.this.bringToFront();
+                    TileView.this.setElevation(Theme.dpf(v.getContext(), 8));
+                    TileView.this.setPivotX(0f);
+                    TileView.this.setPivotY(TileView.this.getHeight() * 0.5f);
+                    resizePill.animate().scaleX(1.35f).scaleY(1.2f).setDuration(90).start();
+                    v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                     return true;
                 } else if (a == MotionEvent.ACTION_MOVE) {
                     float dx = e.getRawX() - downX;
-                    float thresh = Theme.dpf(v.getContext(), 18);
-                    if (!triggered && ((compact && dx > thresh) || (!compact && dx < -thresh))) {
-                        triggered = true;
-                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                        if (editCb != null) editCb.onToggleSize(spec);
+                    float ratio = dx / (float) startW;
+                    float previewScale;
+                    boolean nowCrossed;
+                    if (compact) {
+                        // Pull RIGHT to expand 1x1 -> 2x1
+                        previewScale = Math.max(0.92f, Math.min(2.05f, 1f + ratio));
+                        nowCrossed = ratio >= 0.40f;
+                    } else {
+                        // Pull LEFT to shorten 2x1 -> 1x1
+                        previewScale = Math.max(0.46f, Math.min(1.06f, 1f + ratio));
+                        nowCrossed = ratio <= -0.26f;
                     }
+                    TileView.this.setScaleX(previewScale);
+                    if (nowCrossed && !crossedThreshold) {
+                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                    }
+                    crossedThreshold = nowCrossed;
                     return true;
                 } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
                     Theme.lockAncestors(v, false);
-                    if (!triggered && a == MotionEvent.ACTION_UP) {
+                    resizePill.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+                    TileView.this.setElevation(0f);
+                    boolean commit = (a == MotionEvent.ACTION_UP) && crossedThreshold;
+                    if (commit && editCb != null) {
+                        TileView.this.setScaleX(1f);
                         v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                        if (editCb != null) editCb.onToggleSize(spec);
+                        editCb.onToggleSize(spec);
+                    } else {
+                        TileView.this.animate()
+                            .scaleX(1f)
+                            .setDuration(220)
+                            .setInterpolator(new OvershootInterpolator(1.35f))
+                            .start();
                     }
                     return true;
                 }
                 return false;
             }
         });
-        LayoutParams rhLp = new LayoutParams(Theme.dp(c, 22), -1, Gravity.END | Gravity.CENTER_VERTICAL);
-        rhLp.rightMargin = -Theme.dp(c, 8);
+        LayoutParams rhLp = new LayoutParams(Theme.dp(c, 28), -1, Gravity.END | Gravity.CENTER_VERTICAL);
+        rhLp.rightMargin = -Theme.dp(c, 10);
         addView(resizeHandle, rhLp);
 
         // Hold-to-drag touch forwarding
@@ -218,6 +249,8 @@ final class TileView extends FrameLayout {
                     dragging = true;
                     v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                     Theme.lockAncestors(v, true);
+                    setPivotX(getWidth() * 0.5f);
+                    setPivotY(getHeight() * 0.5f);
                     setElevation(Theme.dpf(getContext(), 10));
                     animate().scaleX(1.06f).scaleY(1.06f).alpha(0.92f).setDuration(110).start();
                     if (editCb != null) {
@@ -333,11 +366,13 @@ final class TileView extends FrameLayout {
             currentState = state;
         }
 
-        updateIcon(stateObj);
+        updateIcon(stateObj, targetFg);
     }
 
     private void popBounce() {
         animate().cancel();
+        setPivotX(getWidth() * 0.5f);
+        setPivotY(getHeight() * 0.5f);
         setScaleX(0.91f);
         setScaleY(0.91f);
         animate()
@@ -374,29 +409,34 @@ final class TileView extends FrameLayout {
         morphAnim.start();
     }
 
-    private void updateIcon(Object stateObj) {
+    private void updateIcon(Object stateObj, int fgColor) {
         try {
             Object supplier = safeField(stateObj, "iconSupplier");
             Object icon = supplier == null ? null : XposedHelpers.callMethod(supplier, "get");
             if (icon == null) icon = safeField(stateObj, "icon");
-            if (icon == null) return;
+            if (icon != null) {
+                int hash = System.identityHashCode(icon) ^ icon.hashCode();
+                if (hash == lastIconHash && iconView.getDrawable() != null) return;
 
-            int hash = System.identityHashCode(icon) ^ icon.hashCode();
-            if (hash == lastIconHash && iconView.getDrawable() != null) return;
-
-            Drawable d = (Drawable) XposedHelpers.callMethod(icon, "getDrawable", getContext());
-            if (d == null) return;
-
-            int size = Theme.dp(getContext(), compact ? 23 : 20);
-            Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
-            Rect oldBounds = d.copyBounds();
-            d.setBounds(0, 0, size, size);
-            d.draw(new Canvas(bmp));
-            d.setBounds(oldBounds);
-            iconView.setImageBitmap(bmp);
-            lastIconHash = hash;
+                Drawable d = (Drawable) XposedHelpers.callMethod(icon, "getDrawable", getContext());
+                if (d != null) {
+                    int size = Theme.dp(getContext(), compact ? 23 : 20);
+                    Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                    Rect oldBounds = d.copyBounds();
+                    d.setBounds(0, 0, size, size);
+                    d.draw(new Canvas(bmp));
+                    d.setBounds(oldBounds);
+                    iconView.setImageBitmap(bmp);
+                    lastIconHash = hash;
+                    return;
+                }
+            }
         } catch (Throwable t) {
             XposedBridge.log("AOSPQS icon error: " + t);
+        }
+        // Fallback crisp vector icon so no tile is ever blank
+        if (iconView.getDrawable() == null) {
+            iconView.setImageDrawable(Icons.makeForSpec(getContext(), spec, fgColor, compact ? 23 : 20));
         }
     }
 
