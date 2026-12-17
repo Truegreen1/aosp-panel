@@ -16,6 +16,7 @@ import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.animation.AccelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -35,9 +36,11 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Material You / Pixel OS (Android 16 QPR1) Quick Settings panel for One UI 9.
- * Adapts to the phone's active color palette, differentiates scrolling from shade dismissal,
- * and supports real long-press drag-to-reorder and drag-edge resizing in Edit Mode.
+ * Dynamic Material You Quick Settings panel modeled directly after Android 16 QPR1:
+ * - Normal mode: frosted glass over One UI 9 live blur
+ * - Edit tiles mode: <- back | Remove pill, Edit tiles header, rounded accent frame
+ *   around active tiles (select to show right-edge resize pill, hold & drag to move),
+ *   and circular "+" tiles with labels underneath in the Available tray.
  */
 final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     interface ModeListener {
@@ -84,8 +87,12 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
 
     private final LinearLayout headerRow;
     private final LinearLayout normalHeaderRight;
-    private final LinearLayout editHeaderRight;
+    private final LinearLayout editTopBar;
+    private final LinearLayout editTitleBlock;
     private final TextView editTitle;
+    private final TextView editSubtitle;
+    private final TextView removeBtn;
+    private final TextView resetChip;
     private final TextClock clockView;
     private final TextClock dateView;
     private final View clockCol;
@@ -93,12 +100,11 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private final LinearLayout bodyContent;
     private final BrightnessBar brightnessBar;
     private final MediaCard mediaCard;
+    private final LinearLayout gridFrame;
     private final LinearLayout gridContainer;
-    private final LinearLayout availableSection;
+    private final LinearLayout availableCard;
     private final LinearLayout availableGrid;
     private final TextView modeChip;
-    private final TextView doneChip;
-    private final TextView resetChip;
     private final View handleView;
     private GradientDrawable backdrop;
 
@@ -109,12 +115,10 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private String lastLayoutSig = "";
     private boolean samsungMode = false;
     private boolean editMode = false;
+    private String selectedSpec = null;
 
-    // Live drag-and-drop state
     private String draggingSpec = null;
     private long lastSwapMs = 0L;
-
-    // Smart scroll-vs-dismiss state
     private final int touchSlop;
     private float dismissStartY = 0f;
     private float dismissStartX = 0f;
@@ -137,7 +141,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         int topPad = Theme.statusBarHeight(c) + Theme.dp(c, 4);
         setPadding(Theme.dp(c, 16), topPad, Theme.dp(c, 16), Theme.dp(c, 8));
 
-        // 1. Header
+        // 1A. Normal Header
         headerRow = new LinearLayout(c);
         headerRow.setOrientation(HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -159,14 +163,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         cc.addView(dateView, new LayoutParams(-2, -2));
         clockCol = cc;
         headerRow.addView(clockCol, new LayoutParams(0, -2, 1f));
-
-        editTitle = new TextView(c);
-        editTitle.setText("Edit tiles");
-        editTitle.setTypeface(Theme.FONT_MEDIUM);
-        editTitle.setTextSize(20f);
-        editTitle.setTextColor(Theme.ON_SURFACE);
-        editTitle.setVisibility(View.GONE);
-        headerRow.addView(editTitle, new LayoutParams(0, -2, 1f));
 
         normalHeaderRight = new LinearLayout(c);
         normalHeaderRight.setOrientation(HORIZONTAL);
@@ -221,10 +217,26 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         normalHeaderRight.addView(modeChip, new LayoutParams(-2, Theme.dp(c, 34)));
         headerRow.addView(normalHeaderRight, new LayoutParams(-2, -2));
 
-        editHeaderRight = new LinearLayout(c);
-        editHeaderRight.setOrientation(HORIZONTAL);
-        editHeaderRight.setGravity(Gravity.CENTER_VERTICAL);
-        editHeaderRight.setVisibility(View.GONE);
+        LayoutParams headerLp = new LayoutParams(-1, -2);
+        headerLp.bottomMargin = Theme.dp(c, 14);
+        addView(headerRow, headerLp);
+
+        // 1B. Edit Mode Top Bar (matching Android 16 QPR1: <- back | Reset | Remove)
+        editTopBar = new LinearLayout(c);
+        editTopBar.setOrientation(HORIZONTAL);
+        editTopBar.setGravity(Gravity.CENTER_VERTICAL);
+        editTopBar.setVisibility(View.GONE);
+
+        View backBtn = headerIconBtn(c, Icons.BACK, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                setEditMode(false);
+            }
+        });
+        editTopBar.addView(backBtn, new LayoutParams(Theme.dp(c, 38), Theme.dp(c, 38)));
+
+        editTopBar.addView(new View(c), new LayoutParams(0, 1, 1f));
 
         resetChip = new TextView(c);
         resetChip.setText("Reset");
@@ -244,30 +256,50 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         });
         LayoutParams rstLp = new LayoutParams(-2, Theme.dp(c, 34));
         rstLp.rightMargin = Theme.dp(c, 8);
-        editHeaderRight.addView(resetChip, rstLp);
+        editTopBar.addView(resetChip, rstLp);
 
-        doneChip = new TextView(c);
-        doneChip.setText("Done");
-        doneChip.setTypeface(Theme.FONT_MEDIUM);
-        doneChip.setTextSize(12.5f);
-        doneChip.setTextColor(Theme.ON_ACCENT);
-        doneChip.setGravity(Gravity.CENTER);
-        doneChip.setPadding(Theme.dp(c, 16), 0, Theme.dp(c, 16), 0);
-        doneChip.setBackground(Theme.rippleRounded(c, Theme.ACCENT, Theme.RADIUS_CHIP, Theme.RIPPLE_DARK));
-        Theme.attachPressScale(doneChip, 0.93f);
-        doneChip.setOnClickListener(new OnClickListener() {
+        removeBtn = new TextView(c);
+        removeBtn.setText("Remove");
+        removeBtn.setTypeface(Theme.FONT_MEDIUM);
+        removeBtn.setTextSize(12.5f);
+        removeBtn.setGravity(Gravity.CENTER);
+        removeBtn.setPadding(Theme.dp(c, 16), 0, Theme.dp(c, 16), 0);
+        Theme.attachPressScale(removeBtn, 0.93f);
+        removeBtn.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                setEditMode(false);
+                if (selectedSpec != null) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    removeSpec(selectedSpec);
+                }
             }
         });
-        editHeaderRight.addView(doneChip, new LayoutParams(-2, Theme.dp(c, 34)));
-        headerRow.addView(editHeaderRight, new LayoutParams(-2, -2));
+        editTopBar.addView(removeBtn, new LayoutParams(-2, Theme.dp(c, 34)));
 
-        LayoutParams headerLp = new LayoutParams(-1, -2);
-        headerLp.bottomMargin = Theme.dp(c, 14);
-        addView(headerRow, headerLp);
+        LayoutParams etbLp = new LayoutParams(-1, -2);
+        etbLp.bottomMargin = Theme.dp(c, 10);
+        addView(editTopBar, etbLp);
+
+        // 1C. Edit Mode Title Block ("Edit tiles" + subtitle)
+        editTitleBlock = new LinearLayout(c);
+        editTitleBlock.setOrientation(VERTICAL);
+        editTitleBlock.setVisibility(View.GONE);
+        editTitleBlock.setPadding(Theme.dp(c, 4), 0, 0, Theme.dp(c, 12));
+
+        editTitle = new TextView(c);
+        editTitle.setText("Edit tiles");
+        editTitle.setTypeface(Theme.FONT_MEDIUM);
+        editTitle.setTextSize(26f);
+        editTitle.setTextColor(Theme.ON_SURFACE);
+        editTitleBlock.addView(editTitle, new LayoutParams(-2, -2));
+
+        editSubtitle = new TextView(c);
+        editSubtitle.setText("Select tiles to rearrange and resize");
+        editSubtitle.setTypeface(Theme.FONT_REGULAR);
+        editSubtitle.setTextSize(13f);
+        editSubtitle.setTextColor(Theme.ON_SURFACE_MUTED);
+        editTitleBlock.addView(editSubtitle, new LayoutParams(-2, -2));
+        addView(editTitleBlock, new LayoutParams(-1, -2));
 
         // 2. Scrollable body
         scroller = new QsScrollView(c);
@@ -276,7 +308,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         scroller.setFillViewport(false);
         scroller.setClipToPadding(false);
         scroller.setClipChildren(false);
-        scroller.setPadding(0, 0, 0, Theme.dp(c, 22));
+        scroller.setPadding(0, 0, 0, Theme.dp(c, 20));
 
         bodyContent = new LinearLayout(c);
         bodyContent.setOrientation(VERTICAL);
@@ -287,30 +319,36 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         brightLp.bottomMargin = Theme.dp(c, 14);
         bodyContent.addView(brightnessBar, brightLp);
 
+        // Active tile grid wrapped in a rounded accent-outlined frame during Edit Mode
+        gridFrame = new LinearLayout(c);
+        gridFrame.setOrientation(VERTICAL);
+        gridFrame.setClipChildren(false);
         gridContainer = new LinearLayout(c);
         gridContainer.setOrientation(VERTICAL);
         gridContainer.setClipChildren(false);
-        bodyContent.addView(gridContainer, new LayoutParams(-1, -2));
+        gridFrame.addView(gridContainer, new LayoutParams(-1, -2));
+        bodyContent.addView(gridFrame, new LayoutParams(-1, -2));
 
-        availableSection = new LinearLayout(c);
-        availableSection.setOrientation(VERTICAL);
-        availableSection.setVisibility(View.GONE);
-        LayoutParams avSecLp = new LayoutParams(-1, -2);
-        avSecLp.topMargin = Theme.dp(c, 18);
+        // Edit-only Available Tiles frosted tray (matching 9to5Google A16 QPR1)
+        availableCard = new LinearLayout(c);
+        availableCard.setOrientation(VERTICAL);
+        availableCard.setVisibility(View.GONE);
+        availableCard.setPadding(Theme.dp(c, 14), Theme.dp(c, 14), Theme.dp(c, 14), Theme.dp(c, 10));
+        LayoutParams avCardLp = new LayoutParams(-1, -2);
+        avCardLp.topMargin = Theme.dp(c, 16);
 
-        TextView avHint = new TextView(c);
-        avHint.setText("Hold & drag to move  \u00b7  Drag edge pill to resize");
-        avHint.setTypeface(Theme.FONT_MEDIUM);
-        avHint.setTextSize(11.5f);
-        avHint.setTextColor(Theme.ON_SURFACE_MUTED);
-        avHint.setPadding(Theme.dp(c, 4), 0, 0, Theme.dp(c, 10));
-        availableSection.addView(avHint, new LayoutParams(-1, -2));
+        TextView avTitle = new TextView(c);
+        avTitle.setText("Available tiles");
+        avTitle.setTypeface(Theme.FONT_MEDIUM);
+        avTitle.setTextSize(14f);
+        avTitle.setTextColor(Theme.ON_SURFACE);
+        avTitle.setPadding(Theme.dp(c, 4), 0, 0, Theme.dp(c, 12));
+        availableCard.addView(avTitle, new LayoutParams(-1, -2));
 
         availableGrid = new LinearLayout(c);
         availableGrid.setOrientation(VERTICAL);
-        availableSection.addView(availableGrid, new LayoutParams(-1, -2));
-
-        bodyContent.addView(availableSection, avSecLp);
+        availableCard.addView(availableGrid, new LayoutParams(-1, -2));
+        bodyContent.addView(availableCard, avCardLp);
 
         mediaCard = new MediaCard(c);
         LayoutParams mediaLp = new LayoutParams(-1, -2);
@@ -320,7 +358,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         scroller.addView(bodyContent, new FrameLayout.LayoutParams(-1, -2));
         addView(scroller, new LayoutParams(-1, 0, 1f));
 
-        // 3. Bottom handle (always closes the shade when swiped up)
+        // 3. Bottom handle
         LinearLayout footer = new LinearLayout(c);
         footer.setGravity(Gravity.CENTER);
         footer.setPadding(0, Theme.dp(c, 14), 0, Theme.dp(c, 10));
@@ -350,9 +388,19 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         int base = Theme.SCRIM & 0x00FFFFFF;
         backdrop = new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[] { (0x48 << 24) | base, (0x18 << 24) | base, (0x3A << 24) | base }
+            new int[] { (0x50 << 24) | base, (0x1C << 24) | base, (0x40 << 24) | base }
         );
         if (!samsungMode) setBackground(backdrop);
+    }
+
+    private void updateRemoveButton() {
+        boolean hasSel = selectedSpec != null;
+        removeBtn.setEnabled(hasSel);
+        removeBtn.setAlpha(hasSel ? 1f : 0.45f);
+        removeBtn.setTextColor(hasSel ? Theme.ON_ACCENT : Theme.ON_SURFACE_MUTED);
+        removeBtn.setBackground(hasSel
+            ? Theme.rippleRounded(ctx, Theme.ACCENT, Theme.RADIUS_CHIP, Theme.RIPPLE_DARK)
+            : Theme.rippleGlass(ctx, Theme.SURFACE_ALT, Theme.RADIUS_CHIP, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
     }
 
     private void applyLivePalette() {
@@ -361,10 +409,10 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         clockView.setTextColor(Theme.ON_SURFACE);
         dateView.setTextColor(Theme.ON_SURFACE_MUTED);
         editTitle.setTextColor(Theme.ON_SURFACE);
-        doneChip.setTextColor(Theme.ON_ACCENT);
-        doneChip.setBackground(Theme.rippleRounded(ctx, Theme.ACCENT, Theme.RADIUS_CHIP, Theme.RIPPLE_DARK));
+        editSubtitle.setTextColor(Theme.ON_SURFACE_MUTED);
         resetChip.setTextColor(Theme.ON_SURFACE);
         resetChip.setBackground(Theme.rippleGlass(ctx, Theme.SURFACE_ALT, Theme.RADIUS_CHIP, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
+        updateRemoveButton();
         if (!samsungMode) {
             modeChip.setTextColor(Theme.ON_SURFACE);
             modeChip.setBackground(Theme.rippleGlass(ctx, Theme.SURFACE_ALT, Theme.RADIUS_CHIP, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
@@ -385,9 +433,10 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         if (dismissing) return;
         dismissing = true;
         animate()
-            .translationY(-Theme.dpf(ctx, 26))
+            .translationY(-Theme.dpf(ctx, 90))
             .alpha(0f)
-            .setDuration(140)
+            .setDuration(200)
+            .setInterpolator(new AccelerateInterpolator(1.3f))
             .withEndAction(new Runnable() {
                 @Override
                 public void run() {
@@ -433,19 +482,30 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         if (editMode == enable) return;
         editMode = enable;
         draggingSpec = null;
+        selectedSpec = null;
 
-        clockCol.setVisibility(enable ? View.GONE : View.VISIBLE);
-        normalHeaderRight.setVisibility(enable ? View.GONE : View.VISIBLE);
-        editTitle.setVisibility(enable ? View.VISIBLE : View.GONE);
-        editHeaderRight.setVisibility(enable ? View.VISIBLE : View.GONE);
+        headerRow.setVisibility(enable ? View.GONE : View.VISIBLE);
+        editTopBar.setVisibility(enable ? View.VISIBLE : View.GONE);
+        editTitleBlock.setVisibility(enable ? View.VISIBLE : View.GONE);
         brightnessBar.setVisibility(enable ? View.GONE : View.VISIBLE);
-        availableSection.setVisibility(enable ? View.VISIBLE : View.GONE);
+        availableCard.setVisibility(enable ? View.VISIBLE : View.GONE);
 
         if (enable) {
+            // Draw rounded accent frame around the active grid (exact A16 QPR1 look)
+            GradientDrawable frameBg = Theme.glassRounded(
+                ctx, (Theme.SURFACE & 0x00FFFFFF) | 0x44000000, 26, Theme.ACCENT);
+            frameBg.setStroke(Math.max(2, Theme.dp(ctx, 1.5f)), Theme.ACCENT);
+            gridFrame.setBackground(frameBg);
+            gridFrame.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 10), Theme.dp(ctx, 10), Theme.dp(ctx, 10));
+            availableCard.setBackground(Theme.glassRounded(ctx, Theme.SURFACE, 24, Theme.GLASS_BORDER));
+
             mediaCard.setVisibility(View.GONE);
-            rebuildAll(true);
+            updateRemoveButton();
+            rebuildAll(false);
             renderAvailablePool();
         } else {
+            gridFrame.setBackground(null);
+            gridFrame.setPadding(0, 0, 0, 0);
             rebuildAll(false);
             mediaCard.refreshSessions();
         }
@@ -572,9 +632,11 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
 
     private void resetLayoutToDefault() {
         prefs.edit().remove(PREF_ITEMS).apply();
+        selectedSpec = null;
         initDefaultLayout();
         saveLayout();
-        rebuildAll(true);
+        updateRemoveButton();
+        rebuildAll(false);
         renderAvailablePool();
     }
 
@@ -598,18 +660,28 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         return sb.toString();
     }
 
-    // --- TileView.EditCallbacks (Pixel OS drag-and-drop & resize!) ---
-    @Override
-    public void onRemove(String spec) {
+    private void removeSpec(String spec) {
         for (int i = 0; i < activeLayout.size(); i++) {
             if (activeLayout.get(i).spec.equals(spec)) {
                 activeLayout.remove(i);
                 break;
             }
         }
+        if (spec.equals(selectedSpec)) selectedSpec = null;
         saveLayout();
+        updateRemoveButton();
         rebuildAll(false);
         renderAvailablePool();
+    }
+
+    // --- TileView.EditCallbacks ---
+    @Override
+    public void onSelect(String spec) {
+        selectedSpec = spec.equals(selectedSpec) ? null : spec;
+        updateRemoveButton();
+        for (TileView tv : tileViews.values()) {
+            tv.setEditState(editMode, tv.getSpec().equals(selectedSpec));
+        }
     }
 
     @Override
@@ -620,7 +692,9 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
                 break;
             }
         }
+        selectedSpec = spec;
         saveLayout();
+        updateRemoveButton();
         rebuildAll(false);
     }
 
@@ -636,7 +710,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         long now = System.currentTimeMillis();
         if (now - lastSwapMs < 180L) return;
 
-        // Find the tile currently under the user's finger
         int[] loc = new int[2];
         for (int r = 0; r < gridContainer.getChildCount(); r++) {
             View rowV = gridContainer.getChildAt(r);
@@ -698,7 +771,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
                 used = 0;
             }
             TileView tv = getOrCreateTile(item.spec, item.compact);
-            tv.setEditing(editMode);
+            tv.setEditState(editMode, item.spec.equals(selectedSpec));
             LayoutParams lp = new LayoutParams(0, rowH, span);
             lp.setMargins(used == 0 ? 0 : gap, 0, used + span == 4 ? 0 : gap, 0);
             row.addView(tv, lp);
@@ -769,6 +842,9 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         return null;
     }
 
+    /**
+     * Renders the 4-column circular "+" available tiles tray matching Android 16 QPR1!
+     */
     private void renderAvailablePool() {
         availableGrid.removeAllViews();
         List<String> pool = discoverAvailableSpecs();
@@ -778,38 +854,41 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
             empty.setText("All available tiles are in your panel.");
             empty.setTextSize(12.5f);
             empty.setTextColor(Theme.ON_SURFACE_MUTED);
-            empty.setPadding(Theme.dp(ctx, 4), Theme.dp(ctx, 6), 0, Theme.dp(ctx, 6));
             availableGrid.addView(empty);
             return;
         }
 
-        int gap = Theme.dp(ctx, 4);
         LinearLayout row = null;
         for (int i = 0; i < pool.size(); i++) {
-            if (i % 2 == 0) {
+            if (i % 4 == 0) {
                 row = newRow();
                 LayoutParams rlp = new LayoutParams(-1, -2);
-                rlp.bottomMargin = gap * 2;
+                rlp.bottomMargin = Theme.dp(ctx, 12);
                 availableGrid.addView(row, rlp);
             }
             final String spec = pool.get(i);
             Object tile = latestTiles.get(spec);
-            View chip = createAvailableChip(spec, tile);
-            LayoutParams lp = new LayoutParams(0, Theme.dp(ctx, 48), 1f);
-            lp.setMargins(i % 2 == 0 ? 0 : gap, 0, i % 2 == 0 ? gap : 0, 0);
-            row.addView(chip, lp);
+            View item = createAvailableCircleTile(spec, tile);
+            row.addView(item, new LayoutParams(0, -2, 1f));
         }
-        if (pool.size() % 2 == 1 && row != null) {
-            row.addView(new View(ctx), new LayoutParams(0, Theme.dp(ctx, 48), 1f));
+        int rem = pool.size() % 4;
+        if (rem != 0 && row != null) {
+            for (int k = 0; k < 4 - rem; k++) {
+                row.addView(new View(ctx), new LayoutParams(0, 1, 1f));
+            }
         }
     }
 
-    private View createAvailableChip(final String spec, Object tile) {
-        LinearLayout chip = new LinearLayout(ctx);
-        chip.setOrientation(HORIZONTAL);
-        chip.setGravity(Gravity.CENTER_VERTICAL);
-        chip.setPadding(Theme.dp(ctx, 12), 0, Theme.dp(ctx, 10), 0);
-        chip.setBackground(Theme.rippleGlass(ctx, Theme.SURFACE, 22, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
+    private View createAvailableCircleTile(final String spec, Object tile) {
+        LinearLayout col = new LinearLayout(ctx);
+        col.setOrientation(VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(Theme.dp(ctx, 2), 0, Theme.dp(ctx, 2), 0);
+
+        FrameLayout circleWrap = new FrameLayout(ctx);
+        int circleSize = Theme.dp(ctx, 56);
+        FrameLayout circle = new FrameLayout(ctx);
+        circle.setBackground(Theme.rippleGlass(ctx, Theme.SURFACE_ALT, 28, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
 
         CharSequence label = prettifySpec(spec);
         if (tile != null) {
@@ -824,7 +903,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
                 if (icon != null) {
                     Drawable d = (Drawable) XposedHelpers.callMethod(icon, "getDrawable", ctx);
                     if (d != null) {
-                        int size = Theme.dp(ctx, 18);
+                        int size = Theme.dp(ctx, 22);
                         Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
                         Rect old = d.copyBounds();
                         d.setBounds(0, 0, size, size);
@@ -833,36 +912,50 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
                         ImageView iv = new ImageView(ctx);
                         iv.setImageBitmap(bmp);
                         iv.setColorFilter(Theme.ON_SURFACE, PorterDuff.Mode.SRC_IN);
-                        LayoutParams ilp = new LayoutParams(size, size);
-                        ilp.rightMargin = Theme.dp(ctx, 8);
-                        chip.addView(iv, ilp);
+                        circle.addView(iv, new FrameLayout.LayoutParams(size, size, Gravity.CENTER));
                     }
                 }
             } catch (Throwable ignored) {}
         }
 
+        circleWrap.addView(circle, new FrameLayout.LayoutParams(circleSize, circleSize, Gravity.CENTER));
+
+        // Top-right "+" pill badge (matching Data Saver in 9to5Google A16 QPR1 screenshot!)
+        FrameLayout plusBadge = new FrameLayout(ctx);
+        plusBadge.setBackground(Theme.rounded(ctx, Theme.ACCENT, 11));
+        ImageView plusIv = new ImageView(ctx);
+        plusIv.setImageDrawable(Icons.make(ctx, Icons.PLUS, Theme.ON_ACCENT, 12));
+        plusBadge.addView(plusIv, new FrameLayout.LayoutParams(Theme.dp(ctx, 12), Theme.dp(ctx, 12), Gravity.CENTER));
+        FrameLayout.LayoutParams pbLp = new FrameLayout.LayoutParams(
+            Theme.dp(ctx, 20), Theme.dp(ctx, 20), Gravity.TOP | Gravity.END);
+        pbLp.rightMargin = Theme.dp(ctx, 4);
+        circleWrap.addView(plusBadge, pbLp);
+
+        col.addView(circleWrap, new LayoutParams(circleSize + Theme.dp(ctx, 12), circleSize + Theme.dp(ctx, 4)));
+
         TextView tv = new TextView(ctx);
         tv.setText(label);
-        tv.setTypeface(Theme.FONT_MEDIUM);
-        tv.setTextSize(12.5f);
-        tv.setTextColor(Theme.ON_SURFACE);
-        tv.setSingleLine(true);
+        tv.setTypeface(Theme.FONT_REGULAR);
+        tv.setTextSize(11f);
+        tv.setTextColor(Theme.ON_SURFACE_MUTED);
+        tv.setGravity(Gravity.CENTER);
+        tv.setMaxLines(2);
         tv.setEllipsize(TextUtils.TruncateAt.END);
-        chip.addView(tv, new LayoutParams(0, -2, 1f));
+        LayoutParams tvLp = new LayoutParams(-1, -2);
+        tvLp.topMargin = Theme.dp(ctx, 4);
+        col.addView(tv, tvLp);
 
-        ImageView plus = new ImageView(ctx);
-        plus.setImageDrawable(Icons.make(ctx, Icons.PLUS, Theme.ACCENT, 16));
-        chip.addView(plus, new LayoutParams(Theme.dp(ctx, 16), Theme.dp(ctx, 16)));
-
-        Theme.attachPressScale(chip, 0.94f);
-        chip.setOnClickListener(new OnClickListener() {
+        Theme.attachPressScale(col, 0.91f);
+        col.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 Object created = tryCreateTile(spec);
                 if (created != null) {
                     activeLayout.add(new LayoutItem(spec, true));
+                    selectedSpec = spec;
                     saveLayout();
+                    updateRemoveButton();
                     rebuildAll(false);
                     renderAvailablePool();
                 } else {
@@ -870,7 +963,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
                 }
             }
         });
-        return chip;
+        return col;
     }
 
     private static String prettifySpec(String spec) {
@@ -964,13 +1057,17 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     }
 
     /**
-     * Differentiates scrolling vs. closing the shade:
-     * - If content CAN scroll in the swipe direction -> lock ancestors and scroll smoothly.
-     * - If swiping UP when at bottom (cannot scroll down) -> dismiss the shade cleanly!
+     * Overflow-aware ScrollView:
+     * Only locks Samsung's shade parent when content actually overflows AND can scroll
+     * in the direction of the drag; otherwise cleanly slides out on upward swipe.
      */
     private final class QsScrollView extends ScrollView {
         QsScrollView(Context c) {
             super(c);
+        }
+
+        private boolean hasOverflow() {
+            return getChildCount() > 0 && getChildAt(0).getHeight() > getHeight();
         }
 
         @Override
@@ -982,24 +1079,24 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
             if (action == MotionEvent.ACTION_DOWN) {
                 dismissStartY = ev.getRawY();
                 dismissStartX = ev.getRawX();
+                if (hasOverflow()) {
+                    Theme.lockAncestors(this, true);
+                }
             } else if (action == MotionEvent.ACTION_MOVE && !editMode) {
                 float dy = ev.getRawY() - dismissStartY;
                 float dx = Math.abs(ev.getRawX() - dismissStartX);
                 boolean vertical = Math.abs(dy) > touchSlop && Math.abs(dy) > dx * 1.25f;
                 if (vertical) {
                     if (dy < 0) {
-                        // Swiping UP
-                        if (canScrollVertically(1)) {
+                        if (hasOverflow() && canScrollVertically(1)) {
                             Theme.lockAncestors(this, true);
                         } else if (Math.abs(dy) > Theme.dpf(ctx, 56)) {
-                            // At bottom with no more content -> close the shade!
                             Theme.lockAncestors(this, false);
                             dismissPanelAnimated();
                             return true;
                         }
                     } else {
-                        // Swiping DOWN
-                        Theme.lockAncestors(this, canScrollVertically(-1));
+                        Theme.lockAncestors(this, hasOverflow() && canScrollVertically(-1));
                     }
                 }
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {

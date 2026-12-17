@@ -1,6 +1,9 @@
 package dev.aospqs;
 
+import android.app.KeyguardManager;
+import android.content.Context;
 import android.graphics.Rect;
+import android.os.PowerManager;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -16,8 +19,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * LSPosed entry point for AOSP QS (One UI 9).
- * Hooks QSTileImpl refreshes, QSFactoryImpl (to create extra tiles not in stock panel),
- * and SecQSPanelComposeRoot attachment.
+ * Guards against Lock Screen / Keyguard / AOD so the panel never overlays the lock screen.
  */
 public class Main implements IXposedHookLoadPackage {
     private static final String SYSTEMUI_PKG = "com.android.systemui";
@@ -32,6 +34,8 @@ public class Main implements IXposedHookLoadPackage {
     private volatile Object qsFactory;
     private volatile PanelView panel;
     private View notificationStack;
+    private KeyguardManager keyguardManager;
+    private PowerManager powerManager;
     private float lastRootAlpha = -1f;
     private boolean lastVisible = false;
 
@@ -56,7 +60,7 @@ public class Main implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
         if (!SYSTEMUI_PKG.equals(lp.packageName)) return;
-        XposedBridge.log("AOSPQS 1.0 loaded");
+        XposedBridge.log("AOSPQS 1.2 loaded");
 
         XposedBridge.hookAllMethods(
             XposedHelpers.findClass(QS_TILE_CLASS, lp.classLoader),
@@ -73,7 +77,6 @@ public class Main implements IXposedHookLoadPackage {
             }
         );
 
-        // Capture Samsung's QSFactoryImpl so we can create tiles not yet added to stock QS
         try {
             Class<?> factoryCls = XposedHelpers.findClass(QS_FACTORY_CLASS, lp.classLoader);
             XposedBridge.hookAllMethods(factoryCls, "createTile", new XC_MethodHook() {
@@ -141,12 +144,16 @@ public class Main implements IXposedHookLoadPackage {
             }
         }
 
+        Context ctx = root.getContext();
+        keyguardManager = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+        powerManager = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+
         lastRootAlpha = -1f;
         lastVisible = false;
-        panel = new PanelView(root.getContext(), new PanelView.ModeListener() {
+        panel = new PanelView(ctx, new PanelView.ModeListener() {
             @Override
             public void onModeChanged(boolean samsungStock) {
-                applyRootAlpha(root, samsungStock || tiles.isEmpty() ? 1f : 0f);
+                applyRootAlpha(root, samsungStock || tiles.isEmpty() || isLockedOrOff() ? 1f : 0f);
             }
         });
         panel.setQsFactory(qsFactory);
@@ -174,14 +181,16 @@ public class Main implements IXposedHookLoadPackage {
                 PanelView p = panel;
                 if (p == null) return true;
                 try {
-                    float targetAlpha = (p.isSamsungMode() || tiles.isEmpty()) ? 1f : 0f;
+                    boolean lockedOrOff = isLockedOrOff();
+                    boolean wantVisible = !lockedOrOff && isShown(root) && !notificationsShowing(root);
+
+                    float targetAlpha = (p.isSamsungMode() || tiles.isEmpty() || lockedOrOff) ? 1f : 0f;
                     applyRootAlpha(root, targetAlpha);
 
-                    boolean wantVisible = isShown(root) && !notificationsShowing(root);
                     if (wantVisible != lastVisible) {
                         lastVisible = wantVisible;
                         p.onPanelVisibilityChanged(wantVisible);
-                        XposedBridge.log("AOSPQS visible=" + wantVisible);
+                        XposedBridge.log("AOSPQS visible=" + wantVisible + " locked=" + lockedOrOff);
                     }
                 } catch (Throwable t) {
                     XposedBridge.log(t);
@@ -190,7 +199,15 @@ public class Main implements IXposedHookLoadPackage {
             }
         });
 
-        XposedBridge.log("AOSPQS 1.0 panel attached, tiles=" + tiles.size());
+        XposedBridge.log("AOSPQS 1.2 panel attached, tiles=" + tiles.size());
+    }
+
+    private boolean isLockedOrOff() {
+        try {
+            if (powerManager != null && !powerManager.isInteractive()) return true;
+            if (keyguardManager != null && keyguardManager.isKeyguardLocked()) return true;
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     private void applyRootAlpha(View root, float alpha) {

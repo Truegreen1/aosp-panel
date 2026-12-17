@@ -27,14 +27,16 @@ import de.robv.android.xposed.XposedHelpers;
 import java.lang.reflect.Method;
 
 /**
- * Pixel OS (Android 16 QPR1) Expressive Quick Settings tile.
- * In Edit Mode: keeps the real tile icon/label crisp and visible, adds a subtle
- * top-right remove (-) badge, a right-edge pill resize handle (drag or tap to
- * resize between 1x1 and 2x1), and supports long-press drag-and-drop reordering.
+ * Android 16 QPR1 / Pixel OS Quick Settings tile.
+ * In Edit Mode (matching real A16 QPR1):
+ * - No colliding X badges!
+ * - Tap a tile to SELECT it -> shows crisp accent border + right-edge pill resize handle.
+ * - Top header "Remove" button deletes the selected tile cleanly.
+ * - Hold & drag any tile to reorder it live across the grid.
  */
 final class TileView extends FrameLayout {
     interface EditCallbacks {
-        void onRemove(String spec);
+        void onSelect(String spec);
         void onToggleSize(String spec);
         void onDragStart(TileView view, String spec, float rawX, float rawY);
         void onDragMove(float rawX, float rawY);
@@ -52,8 +54,8 @@ final class TileView extends FrameLayout {
     private final ImageView iconView;
     private final TextView labelView;
     private final TextView subView;
-    private final FrameLayout removeBadge;
     private final FrameLayout resizeHandle;
+    private final View resizePill;
 
     private Object tile;
     private int currentState = -1;
@@ -62,6 +64,7 @@ final class TileView extends FrameLayout {
     private int lastIconHash = 0;
     private ValueAnimator morphAnim;
     private boolean editing = false;
+    private boolean selected = false;
     private boolean dragging = false;
 
     TileView(Context c, final String spec, final boolean compact, final EditCallbacks editCb) {
@@ -131,30 +134,11 @@ final class TileView extends FrameLayout {
 
         addView(inner, new LayoutParams(-1, -1));
 
-        // Pixel OS Edit Mode: top-right remove badge
-        removeBadge = new FrameLayout(c);
-        removeBadge.setBackground(Theme.rippleRounded(c, 0xE63D4444, 11, Theme.RIPPLE_LIGHT));
-        ImageView closeIv = new ImageView(c);
-        closeIv.setImageDrawable(Icons.make(c, Icons.CLOSE, 0xFFFFFFFF, 11));
-        removeBadge.addView(closeIv, new LayoutParams(Theme.dp(c, 11), Theme.dp(c, 11), Gravity.CENTER));
-        removeBadge.setVisibility(View.GONE);
-        removeBadge.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                if (editCb != null) editCb.onRemove(spec);
-            }
-        });
-        LayoutParams rmLp = new LayoutParams(Theme.dp(c, 22), Theme.dp(c, 22), Gravity.TOP | Gravity.END);
-        rmLp.topMargin = -Theme.dp(c, 3);
-        rmLp.rightMargin = -Theme.dp(c, 3);
-        addView(removeBadge, rmLp);
-
-        // Pixel OS Edit Mode: right-edge vertical pill resize handle (tap OR drag horizontally to resize!)
+        // ONLY shown when selected in Edit Mode — exact Android 16 QPR1 look!
         resizeHandle = new FrameLayout(c);
-        View pill = new View(c);
-        pill.setBackground(Theme.rounded(c, Theme.ACCENT, 3));
-        resizeHandle.addView(pill, new LayoutParams(Theme.dp(c, 4.5f), Theme.dp(c, 22), Gravity.CENTER));
+        resizePill = new View(c);
+        resizePill.setBackground(Theme.rounded(c, Theme.ACCENT, 4));
+        resizeHandle.addView(resizePill, new LayoutParams(Theme.dp(c, 6), Theme.dp(c, 22), Gravity.CENTER));
         resizeHandle.setVisibility(View.GONE);
         resizeHandle.setOnTouchListener(new OnTouchListener() {
             float downX;
@@ -169,7 +153,7 @@ final class TileView extends FrameLayout {
                     return true;
                 } else if (a == MotionEvent.ACTION_MOVE) {
                     float dx = e.getRawX() - downX;
-                    float thresh = Theme.dpf(v.getContext(), 20);
+                    float thresh = Theme.dpf(v.getContext(), 18);
                     if (!triggered && ((compact && dx > thresh) || (!compact && dx < -thresh))) {
                         triggered = true;
                         v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
@@ -187,10 +171,11 @@ final class TileView extends FrameLayout {
                 return false;
             }
         });
-        LayoutParams rhLp = new LayoutParams(Theme.dp(c, 20), -1, Gravity.END | Gravity.CENTER_VERTICAL);
+        LayoutParams rhLp = new LayoutParams(Theme.dp(c, 22), -1, Gravity.END | Gravity.CENTER_VERTICAL);
+        rhLp.rightMargin = -Theme.dp(c, 8);
         addView(resizeHandle, rhLp);
 
-        // Unified touch handler for normal clicks + Edit Mode hold-to-drag reordering
+        // Hold-to-drag touch forwarding
         setOnTouchListener(new OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent e) {
@@ -218,7 +203,7 @@ final class TileView extends FrameLayout {
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 if (editing) {
-                    if (editCb != null) editCb.onToggleSize(spec);
+                    if (editCb != null) editCb.onSelect(spec);
                 } else {
                     popBounce();
                     invokeTile("click");
@@ -230,13 +215,13 @@ final class TileView extends FrameLayout {
             @Override
             public boolean onLongClick(View v) {
                 if (editing) {
-                    // Start live hold-to-drag reorder (just like Pixel OS!)
                     dragging = true;
                     v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                     Theme.lockAncestors(v, true);
                     setElevation(Theme.dpf(getContext(), 10));
-                    animate().scaleX(1.07f).scaleY(1.07f).alpha(0.92f).setDuration(120).start();
+                    animate().scaleX(1.06f).scaleY(1.06f).alpha(0.92f).setDuration(110).start();
                     if (editCb != null) {
+                        editCb.onSelect(spec);
                         int[] loc = new int[2];
                         getLocationOnScreen(loc);
                         editCb.onDragStart(TileView.this, spec, loc[0] + getWidth() * 0.5f, loc[1] + getHeight() * 0.5f);
@@ -250,27 +235,28 @@ final class TileView extends FrameLayout {
         });
     }
 
-    String getSpec() {
-        return spec;
-    }
+    String getSpec() { return spec; }
+    boolean isCompact() { return compact; }
 
-    boolean isCompact() {
-        return compact;
-    }
-
-    void setEditing(boolean enable) {
-        if (editing == enable) return;
-        editing = enable;
-        removeBadge.setVisibility(enable ? View.VISIBLE : View.GONE);
-        resizeHandle.setVisibility(enable ? View.VISIBLE : View.GONE);
-        if (enable) {
-            bgDrawable.setStroke(Math.max(2, Theme.dp(getContext(), 1.3f)), Theme.ACCENT);
-        } else {
+    void setEditState(boolean enable, boolean isSelected) {
+        this.editing = enable;
+        this.selected = enable && isSelected;
+        resizeHandle.setVisibility(this.selected ? View.VISIBLE : View.GONE);
+        resizePill.setBackground(Theme.rounded(getContext(), Theme.ACCENT, 4));
+        if (!enable) {
             dragging = false;
             setElevation(0f);
             setScaleX(1f);
             setScaleY(1f);
             setAlpha(1f);
+        }
+        applyBorder();
+    }
+
+    private void applyBorder() {
+        if (selected) {
+            bgDrawable.setStroke(Math.max(2, Theme.dp(getContext(), 2f)), Theme.ACCENT);
+        } else {
             bgDrawable.setStroke(Math.max(1, Theme.dp(getContext(), 0.8f)), Theme.GLASS_BORDER);
         }
     }
@@ -297,7 +283,6 @@ final class TileView extends FrameLayout {
         float targetRadius;
         int targetRipple;
         int badgeColor;
-        int strokeColor;
 
         if (state == 2) {
             targetBg = Theme.ACCENT;
@@ -306,7 +291,6 @@ final class TileView extends FrameLayout {
             targetRadius = Theme.dpf(getContext(), compact ? Theme.RADIUS_COMPACT_ON : Theme.RADIUS_WIDE_ON);
             targetRipple = Theme.RIPPLE_DARK;
             badgeColor = 0x00000000;
-            strokeColor = editing ? 0xFFFFFFFF : 0x38FFFFFF;
         } else if (state == 0) {
             targetBg = Theme.SURFACE_DIM;
             targetFg = Theme.ON_SURFACE_DIM;
@@ -314,7 +298,6 @@ final class TileView extends FrameLayout {
             targetRadius = Theme.dpf(getContext(), compact ? Theme.RADIUS_COMPACT_OFF : Theme.RADIUS_WIDE_OFF);
             targetRipple = Theme.RIPPLE_LIGHT;
             badgeColor = compact ? 0x00000000 : 0x55222A2A;
-            strokeColor = editing ? Theme.ACCENT : 0x12FFFFFF;
         } else {
             targetBg = Theme.SURFACE;
             targetFg = Theme.ON_SURFACE;
@@ -322,11 +305,10 @@ final class TileView extends FrameLayout {
             targetRadius = Theme.dpf(getContext(), compact ? Theme.RADIUS_COMPACT_OFF : Theme.RADIUS_WIDE_OFF);
             targetRipple = Theme.RIPPLE_LIGHT;
             badgeColor = compact ? 0x00000000 : Theme.SURFACE_ALT;
-            strokeColor = editing ? Theme.ACCENT : Theme.GLASS_BORDER;
         }
 
         iconBadgeBg.setColor(badgeColor);
-        bgDrawable.setStroke(Math.max(1, Theme.dp(getContext(), editing ? 1.3f : 0.8f)), strokeColor);
+        applyBorder();
         iconView.setColorFilter(targetFg, PorterDuff.Mode.SRC_IN);
 
         if (!compact && labelView != null && subView != null) {
