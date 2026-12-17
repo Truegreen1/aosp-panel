@@ -2,6 +2,8 @@ package dev.aospqs;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.content.res.Resources;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -13,37 +15,33 @@ import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 
 /**
- * Translucent Material 3 Expressive glass palette designed to sit on top of
- * One UI 9's live blurred Quick Panel background.
+ * Dynamic Material You palette that reads the phone's active Android 12+ / One UI 9
+ * color scheme (system_accent1_* and system_neutral1_*) at runtime, layered as
+ * frosted translucent glass over Samsung's live Quick Panel blur.
  */
 final class Theme {
-    // Translucent tinted glass so Samsung's live blur shines right through
-    static final int SCRIM             = 0x280A0F0F;
-    static final int SURFACE           = 0xA81D2424;
-    static final int SURFACE_ALT       = 0x992D3636;
-    static final int SURFACE_DIM       = 0x7A161C1C;
-    static final int GLASS_BORDER      = 0x1EFFFFFF;
+    // Dynamic runtime colors (populated by refreshDynamicPalette, defaults to mint-teal)
+    static int SCRIM             = 0x280A0F0F;
+    static int SURFACE           = 0xA81D2424;
+    static int SURFACE_ALT       = 0x992D3636;
+    static int SURFACE_DIM       = 0x7A161C1C;
+    static int GLASS_BORDER      = 0x22FFFFFF;
 
-    // Soft mint-teal Material 3 Expressive accent
-    static final int ACCENT            = 0xF0AADAD3;
-    static final int ACCENT_TRACK      = 0xF2AADAD3;
-    static final int ON_ACCENT         = 0xFF0A2E2B;
-    static final int ON_ACCENT_SOFT    = 0xFFD9F0EC;
+    static int ACCENT            = 0xF2AADAD3;
+    static int ACCENT_TRACK      = 0xF5AADAD3;
+    static int ON_ACCENT         = 0xFF0A2E2B;
+    static int ON_ACCENT_SOFT    = 0xFFD9F0EC;
 
-    // Text & icon colors
-    static final int ON_SURFACE        = 0xFFF2F6F5;
-    static final int ON_SURFACE_MUTED  = 0xFFC0D0CE;
-    static final int ON_SURFACE_DIM    = 0xFF839391;
+    static int ON_SURFACE        = 0xFFF2F6F5;
+    static int ON_SURFACE_MUTED  = 0xFFC0D0CE;
+    static int ON_SURFACE_DIM    = 0xFF839391;
 
-    // Ripple tints
-    static final int RIPPLE_LIGHT      = 0x33FFFFFF;
-    static final int RIPPLE_DARK       = 0x260A2E2B;
+    static final int RIPPLE_LIGHT = 0x33FFFFFF;
+    static final int RIPPLE_DARK  = 0x26000000;
 
-    // Shared typefaces
     static final Typeface FONT_REGULAR = Typeface.create("sans-serif", Typeface.NORMAL);
     static final Typeface FONT_MEDIUM  = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
-    // Expressive corner radii (dp)
     static final int RADIUS_WIDE_OFF    = 32;
     static final int RADIUS_WIDE_ON     = 20;
     static final int RADIUS_COMPACT_OFF = 32;
@@ -52,6 +50,69 @@ final class Theme {
     static final int RADIUS_CHIP        = 18;
 
     private Theme() {}
+
+    /**
+     * Reads active Material You / wallpaper monet colors from Android framework resources.
+     * Safe on API 23 compilation because resource IDs are resolved at runtime.
+     */
+    static void refreshDynamicPalette(Context c) {
+        int a200 = sysColor(c, "system_accent1_200", 0);
+        int a100 = sysColor(c, "system_accent1_100", 0);
+        int a800 = sysColor(c, "system_accent1_800", 0);
+        int a900 = sysColor(c, "system_accent1_900", 0);
+        int n900 = sysColor(c, "system_neutral1_900", 0);
+        int n800 = sysColor(c, "system_neutral2_800", 0);
+        int n100 = sysColor(c, "system_neutral1_100", 0);
+        int n200 = sysColor(c, "system_neutral2_200", 0);
+
+        if (a200 != 0) {
+            ACCENT = withAlpha(a200, 0xF2);
+            ACCENT_TRACK = withAlpha(a200, 0xF5);
+        }
+        if (a800 != 0 || a900 != 0) {
+            ON_ACCENT = (a900 != 0 ? a900 : a800) | 0xFF000000;
+        }
+        if (a100 != 0) {
+            ON_ACCENT_SOFT = a100 | 0xFF000000;
+        }
+        if (n900 != 0) {
+            SURFACE = withAlpha(shiftLightness(n900, 1.25f), 0xA8);
+            SURFACE_DIM = withAlpha(n900, 0x7A);
+            SCRIM = withAlpha(n900, 0x2A);
+        }
+        if (n800 != 0) {
+            SURFACE_ALT = withAlpha(n800, 0x99);
+        }
+        if (n100 != 0) {
+            ON_SURFACE = n100 | 0xFF000000;
+        }
+        if (n200 != 0) {
+            ON_SURFACE_MUTED = withAlpha(n200, 0xD9);
+            ON_SURFACE_DIM = withAlpha(n200, 0x80);
+        }
+    }
+
+    private static int sysColor(Context c, String name, int fallback) {
+        try {
+            Resources res = c.getResources();
+            int id = res.getIdentifier(name, "color", "android");
+            if (id > 0) {
+                return res.getColor(id);
+            }
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static int withAlpha(int color, int alpha) {
+        return (color & 0x00FFFFFF) | ((alpha & 0xFF) << 24);
+    }
+
+    private static int shiftLightness(int color, float factor) {
+        float[] hsv = new float[3];
+        Color.colorToHSV(color, hsv);
+        hsv[2] = Math.max(0.08f, Math.min(0.28f, hsv[2] * factor));
+        return Color.HSVToColor(hsv);
+    }
 
     static int dp(Context c, float v) {
         return Math.round(v * c.getResources().getDisplayMetrics().density);

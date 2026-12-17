@@ -35,9 +35,9 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Translucent Material 3 Expressive Quick Settings panel over One UI 9 live blur,
- * with QSFactoryImpl tile creation for extra stock tiles not placed in Samsung QS,
- * smart scroll/dismiss gesture handling, and lively opposing overshoot animations.
+ * Material You / Pixel OS (Android 16 QPR1) Quick Settings panel for One UI 9.
+ * Adapts to the phone's active color palette, differentiates scrolling from shade dismissal,
+ * and supports real long-press drag-to-reorder and drag-edge resizing in Edit Mode.
  */
 final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     interface ModeListener {
@@ -57,7 +57,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         "hotspot", "location", "nfc", "cast", "screenrecord", "sound", "mute"
     );
 
-    // Extra standard AOSP / One UI tile specs to probe via QSFactoryImpl
     private static final List<String> EXTRA_SPECS = Arrays.asList(
         "wifi", "bt", "cell", "flashlight", "dnd", "rotation", "airplane",
         "battery", "hotspot", "location", "nfc", "ui_mode_night", "darkmode",
@@ -87,6 +86,8 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private final LinearLayout normalHeaderRight;
     private final LinearLayout editHeaderRight;
     private final TextView editTitle;
+    private final TextClock clockView;
+    private final TextClock dateView;
     private final View clockCol;
     private final QsScrollView scroller;
     private final LinearLayout bodyContent;
@@ -96,8 +97,10 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private final LinearLayout availableSection;
     private final LinearLayout availableGrid;
     private final TextView modeChip;
+    private final TextView doneChip;
+    private final TextView resetChip;
     private final View handleView;
-    private final GradientDrawable backdrop;
+    private GradientDrawable backdrop;
 
     private final Map<String, TileView> tileViews = new HashMap<String, TileView>();
     private final Map<String, Object> latestTiles = new HashMap<String, Object>();
@@ -107,20 +110,29 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private boolean samsungMode = false;
     private boolean editMode = false;
 
+    // Live drag-and-drop state
+    private String draggingSpec = null;
+    private long lastSwapMs = 0L;
+
+    // Smart scroll-vs-dismiss state
+    private final int touchSlop;
+    private float dismissStartY = 0f;
+    private float dismissStartX = 0f;
+    private boolean dismissing = false;
+
     PanelView(final Context c, ModeListener listener) {
         super(c);
         this.ctx = c;
         this.modeListener = listener;
         this.prefs = c.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        this.touchSlop = ViewConfiguration.get(c).getScaledTouchSlop();
+
+        Theme.refreshDynamicPalette(c);
 
         setOrientation(VERTICAL);
         setClickable(true);
-
-        backdrop = new GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[] { 0x440B1010, 0x140B1010, 0x360B1010 }
-        );
-        setBackground(backdrop);
+        setClipChildren(false);
+        rebuildBackdrop();
 
         int topPad = Theme.statusBarHeight(c) + Theme.dp(c, 4);
         setPadding(Theme.dp(c, 16), topPad, Theme.dp(c, 16), Theme.dp(c, 8));
@@ -132,24 +144,24 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
 
         LinearLayout cc = new LinearLayout(c);
         cc.setOrientation(VERTICAL);
-        TextClock clock = new TextClock(c);
-        clock.setTypeface(Theme.FONT_MEDIUM);
-        clock.setTextSize(30);
-        clock.setTextColor(Theme.ON_SURFACE);
-        cc.addView(clock, new LayoutParams(-2, -2));
+        clockView = new TextClock(c);
+        clockView.setTypeface(Theme.FONT_MEDIUM);
+        clockView.setTextSize(30);
+        clockView.setTextColor(Theme.ON_SURFACE);
+        cc.addView(clockView, new LayoutParams(-2, -2));
 
-        TextClock date = new TextClock(c);
-        date.setFormat12Hour("EEE, d MMM");
-        date.setFormat24Hour("EEE, d MMM");
-        date.setTypeface(Theme.FONT_REGULAR);
-        date.setTextSize(13f);
-        date.setTextColor(Theme.ON_SURFACE_MUTED);
-        cc.addView(date, new LayoutParams(-2, -2));
+        dateView = new TextClock(c);
+        dateView.setFormat12Hour("EEE, d MMM");
+        dateView.setFormat24Hour("EEE, d MMM");
+        dateView.setTypeface(Theme.FONT_REGULAR);
+        dateView.setTextSize(13f);
+        dateView.setTextColor(Theme.ON_SURFACE_MUTED);
+        cc.addView(dateView, new LayoutParams(-2, -2));
         clockCol = cc;
         headerRow.addView(clockCol, new LayoutParams(0, -2, 1f));
 
         editTitle = new TextView(c);
-        editTitle.setText("Edit layout");
+        editTitle.setText("Edit tiles");
         editTitle.setTypeface(Theme.FONT_MEDIUM);
         editTitle.setTextSize(20f);
         editTitle.setTextColor(Theme.ON_SURFACE);
@@ -214,7 +226,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         editHeaderRight.setGravity(Gravity.CENTER_VERTICAL);
         editHeaderRight.setVisibility(View.GONE);
 
-        TextView resetChip = new TextView(c);
+        resetChip = new TextView(c);
         resetChip.setText("Reset");
         resetChip.setTypeface(Theme.FONT_MEDIUM);
         resetChip.setTextSize(12.5f);
@@ -234,7 +246,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         rstLp.rightMargin = Theme.dp(c, 8);
         editHeaderRight.addView(resetChip, rstLp);
 
-        TextView doneChip = new TextView(c);
+        doneChip = new TextView(c);
         doneChip.setText("Done");
         doneChip.setTypeface(Theme.FONT_MEDIUM);
         doneChip.setTextSize(12.5f);
@@ -263,10 +275,12 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         scroller.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
         scroller.setFillViewport(false);
         scroller.setClipToPadding(false);
+        scroller.setClipChildren(false);
         scroller.setPadding(0, 0, 0, Theme.dp(c, 22));
 
         bodyContent = new LinearLayout(c);
         bodyContent.setOrientation(VERTICAL);
+        bodyContent.setClipChildren(false);
 
         brightnessBar = new BrightnessBar(c);
         LayoutParams brightLp = new LayoutParams(-1, -2);
@@ -275,6 +289,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
 
         gridContainer = new LinearLayout(c);
         gridContainer.setOrientation(VERTICAL);
+        gridContainer.setClipChildren(false);
         bodyContent.addView(gridContainer, new LayoutParams(-1, -2));
 
         availableSection = new LinearLayout(c);
@@ -284,7 +299,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         avSecLp.topMargin = Theme.dp(c, 18);
 
         TextView avHint = new TextView(c);
-        avHint.setText("Tap \u2194 to resize  \u00b7  Tap below to add tiles");
+        avHint.setText("Hold & drag to move  \u00b7  Drag edge pill to resize");
         avHint.setTypeface(Theme.FONT_MEDIUM);
         avHint.setTextSize(11.5f);
         avHint.setTextColor(Theme.ON_SURFACE_MUTED);
@@ -305,15 +320,57 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         scroller.addView(bodyContent, new FrameLayout.LayoutParams(-1, -2));
         addView(scroller, new LayoutParams(-1, 0, 1f));
 
-        // 3. Swipe-up-to-close bottom handle
+        // 3. Bottom handle (always closes the shade when swiped up)
         LinearLayout footer = new LinearLayout(c);
         footer.setGravity(Gravity.CENTER);
-        footer.setPadding(0, Theme.dp(c, 12), 0, Theme.dp(c, 8));
+        footer.setPadding(0, Theme.dp(c, 14), 0, Theme.dp(c, 10));
         handleView = new View(c);
-        handleView.setBackground(Theme.rounded(c, 0x66EAF0EF, 2));
-        footer.addView(handleView, new LayoutParams(Theme.dp(c, 40), Theme.dp(c, 4)));
-        attachSwipeClose(footer);
+        handleView.setBackground(Theme.rounded(c, 0x77FFFFFF, 2));
+        footer.addView(handleView, new LayoutParams(Theme.dp(c, 42), Theme.dp(c, 4)));
+        footer.setOnTouchListener(new OnTouchListener() {
+            float startY;
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    startY = e.getRawY();
+                    return true;
+                } else if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                    if (startY - e.getRawY() > touchSlop) {
+                        dismissPanelAnimated();
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
         addView(footer, new LayoutParams(-1, -2));
+    }
+
+    private void rebuildBackdrop() {
+        int base = Theme.SCRIM & 0x00FFFFFF;
+        backdrop = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[] { (0x48 << 24) | base, (0x18 << 24) | base, (0x3A << 24) | base }
+        );
+        if (!samsungMode) setBackground(backdrop);
+    }
+
+    private void applyLivePalette() {
+        Theme.refreshDynamicPalette(ctx);
+        rebuildBackdrop();
+        clockView.setTextColor(Theme.ON_SURFACE);
+        dateView.setTextColor(Theme.ON_SURFACE_MUTED);
+        editTitle.setTextColor(Theme.ON_SURFACE);
+        doneChip.setTextColor(Theme.ON_ACCENT);
+        doneChip.setBackground(Theme.rippleRounded(ctx, Theme.ACCENT, Theme.RADIUS_CHIP, Theme.RIPPLE_DARK));
+        resetChip.setTextColor(Theme.ON_SURFACE);
+        resetChip.setBackground(Theme.rippleGlass(ctx, Theme.SURFACE_ALT, Theme.RADIUS_CHIP, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
+        if (!samsungMode) {
+            modeChip.setTextColor(Theme.ON_SURFACE);
+            modeChip.setBackground(Theme.rippleGlass(ctx, Theme.SURFACE_ALT, Theme.RADIUS_CHIP, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
+        }
+        brightnessBar.syncFromSystem();
+        bindVisibleTiles(false);
     }
 
     void setQsFactory(Object factory) {
@@ -324,24 +381,23 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         return samsungMode;
     }
 
-    private void attachSwipeClose(View handleArea) {
-        final int slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
-        handleArea.setOnTouchListener(new OnTouchListener() {
-            float startY;
-            @Override
-            public boolean onTouch(View v, MotionEvent e) {
-                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    startY = e.getY();
-                    return true;
-                } else if (e.getActionMasked() == MotionEvent.ACTION_UP) {
-                    if (startY - e.getY() > slop) {
-                        collapseShade();
-                    }
-                    return true;
+    private void dismissPanelAnimated() {
+        if (dismissing) return;
+        dismissing = true;
+        animate()
+            .translationY(-Theme.dpf(ctx, 26))
+            .alpha(0f)
+            .setDuration(140)
+            .withEndAction(new Runnable() {
+                @Override
+                public void run() {
+                    collapseShade();
+                    setTranslationY(0f);
+                    setAlpha(1f);
+                    dismissing = false;
                 }
-                return false;
-            }
-        });
+            })
+            .start();
     }
 
     private void collapseShade() {
@@ -376,6 +432,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private void setEditMode(boolean enable) {
         if (editMode == enable) return;
         editMode = enable;
+        draggingSpec = null;
 
         clockCol.setVisibility(enable ? View.GONE : View.VISIBLE);
         normalHeaderRight.setVisibility(enable ? View.GONE : View.VISIBLE);
@@ -406,11 +463,12 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
 
     void onPanelVisibilityChanged(boolean visible) {
         if (visible && !samsungMode) {
-            brightnessBar.syncFromSystem();
+            applyLivePalette();
             mediaCard.refreshSessions();
             animateOpen();
         } else if (!visible) {
             if (editMode) setEditMode(false);
+            dismissing = false;
             animate().cancel();
             setVisibility(View.INVISIBLE);
             setAlpha(1f);
@@ -418,14 +476,10 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         }
     }
 
-    /**
-     * Lively opposing motion entrance:
-     * Header & Brightness expand/drop from above, tile rows cascade with overshoot,
-     * and MediaCard gently floats up from below.
-     */
     private void animateOpen() {
         animate().cancel();
         setAlpha(0f);
+        setTranslationY(0f);
         setVisibility(View.VISIBLE);
         animate().alpha(1f).setDuration(150).start();
 
@@ -544,6 +598,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         return sb.toString();
     }
 
+    // --- TileView.EditCallbacks (Pixel OS drag-and-drop & resize!) ---
     @Override
     public void onRemove(String spec) {
         for (int i = 0; i < activeLayout.size(); i++) {
@@ -558,24 +613,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     }
 
     @Override
-    public void onMove(String spec, int delta) {
-        int idx = -1;
-        for (int i = 0; i < activeLayout.size(); i++) {
-            if (activeLayout.get(i).spec.equals(spec)) {
-                idx = i;
-                break;
-            }
-        }
-        if (idx < 0) return;
-        int target = idx + delta;
-        if (target < 0 || target >= activeLayout.size()) return;
-        LayoutItem moving = activeLayout.remove(idx);
-        activeLayout.add(target, moving);
-        saveLayout();
-        rebuildAll(false);
-    }
-
-    @Override
     public void onToggleSize(String spec) {
         for (LayoutItem it : activeLayout) {
             if (it.spec.equals(spec)) {
@@ -584,6 +621,61 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
             }
         }
         saveLayout();
+        rebuildAll(false);
+    }
+
+    @Override
+    public void onDragStart(TileView view, String spec, float rawX, float rawY) {
+        draggingSpec = spec;
+        lastSwapMs = 0L;
+    }
+
+    @Override
+    public void onDragMove(float rawX, float rawY) {
+        if (draggingSpec == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastSwapMs < 180L) return;
+
+        // Find the tile currently under the user's finger
+        int[] loc = new int[2];
+        for (int r = 0; r < gridContainer.getChildCount(); r++) {
+            View rowV = gridContainer.getChildAt(r);
+            if (!(rowV instanceof LinearLayout)) continue;
+            LinearLayout row = (LinearLayout) rowV;
+            for (int c = 0; c < row.getChildCount(); c++) {
+                View child = row.getChildAt(c);
+                if (!(child instanceof TileView)) continue;
+                TileView target = (TileView) child;
+                String targetSpec = target.getSpec();
+                if (targetSpec.equals(draggingSpec)) continue;
+                target.getLocationOnScreen(loc);
+                if (rawX >= loc[0] && rawX <= loc[0] + target.getWidth()
+                    && rawY >= loc[1] && rawY <= loc[1] + target.getHeight()) {
+                    swapSpecs(draggingSpec, targetSpec);
+                    target.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                    lastSwapMs = now;
+                    return;
+                }
+            }
+        }
+    }
+
+    @Override
+    public void onDragEnd() {
+        draggingSpec = null;
+        saveLayout();
+    }
+
+    private void swapSpecs(String a, String b) {
+        int ia = -1, ib = -1;
+        for (int i = 0; i < activeLayout.size(); i++) {
+            String s = activeLayout.get(i).spec;
+            if (s.equals(a)) ia = i;
+            if (s.equals(b)) ib = i;
+        }
+        if (ia < 0 || ib < 0 || ia == ib) return;
+        LayoutItem moving = activeLayout.remove(ia);
+        activeLayout.add(ib, moving);
         rebuildAll(false);
     }
 
@@ -632,9 +724,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         }
     }
 
-    /**
-     * Collects ALL available specs: already-hooked tiles + Samsung's stock list + curated extras.
-     */
     private List<String> discoverAvailableSpecs() {
         Set<String> inUse = new HashSet<String>();
         for (LayoutItem it : activeLayout) inUse.add(it.spec);
@@ -643,9 +732,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         for (String spec : latestTiles.keySet()) {
             if (!inUse.contains(spec)) candidates.add(spec);
         }
-
         if (qsFactory != null) {
-            // Read SystemUI's stock tile list resource
             int resId = ctx.getResources().getIdentifier("quick_settings_tiles_stock", "string", "com.android.systemui");
             if (resId > 0) {
                 try {
@@ -653,9 +740,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
                     if (stock != null) {
                         for (String s : stock.split(",")) {
                             String trimmed = s.trim();
-                            if (trimmed.length() > 0 && !inUse.contains(trimmed)) {
-                                candidates.add(trimmed);
-                            }
+                            if (trimmed.length() > 0 && !inUse.contains(trimmed)) candidates.add(trimmed);
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -799,6 +884,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setClipChildren(false);
         return row;
     }
 
@@ -878,28 +964,44 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     }
 
     /**
-     * Never locks ancestors on ACTION_DOWN; only claims vertical scroll gestures
-     * when the user actually drags in a direction that has scrollable room.
+     * Differentiates scrolling vs. closing the shade:
+     * - If content CAN scroll in the swipe direction -> lock ancestors and scroll smoothly.
+     * - If swiping UP when at bottom (cannot scroll down) -> dismiss the shade cleanly!
      */
-    private static final class QsScrollView extends ScrollView {
-        private final int touchSlop;
-        private float downY;
-
+    private final class QsScrollView extends ScrollView {
         QsScrollView(Context c) {
             super(c);
-            touchSlop = ViewConfiguration.get(c).getScaledTouchSlop();
         }
 
         @Override
         public boolean dispatchTouchEvent(MotionEvent ev) {
+            if (draggingSpec != null) {
+                return super.dispatchTouchEvent(ev);
+            }
             int action = ev.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
-                downY = ev.getY();
-            } else if (action == MotionEvent.ACTION_MOVE) {
-                float dy = ev.getY() - downY;
-                boolean canScroll = (dy < -touchSlop && canScrollVertically(1))
-                    || (dy > touchSlop && canScrollVertically(-1));
-                Theme.lockAncestors(this, canScroll);
+                dismissStartY = ev.getRawY();
+                dismissStartX = ev.getRawX();
+            } else if (action == MotionEvent.ACTION_MOVE && !editMode) {
+                float dy = ev.getRawY() - dismissStartY;
+                float dx = Math.abs(ev.getRawX() - dismissStartX);
+                boolean vertical = Math.abs(dy) > touchSlop && Math.abs(dy) > dx * 1.25f;
+                if (vertical) {
+                    if (dy < 0) {
+                        // Swiping UP
+                        if (canScrollVertically(1)) {
+                            Theme.lockAncestors(this, true);
+                        } else if (Math.abs(dy) > Theme.dpf(ctx, 56)) {
+                            // At bottom with no more content -> close the shade!
+                            Theme.lockAncestors(this, false);
+                            dismissPanelAnimated();
+                            return true;
+                        }
+                    } else {
+                        // Swiping DOWN
+                        Theme.lockAncestors(this, canScrollVertically(-1));
+                    }
+                }
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 Theme.lockAncestors(this, false);
             }
