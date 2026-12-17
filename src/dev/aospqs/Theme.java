@@ -41,6 +41,7 @@ final class Theme {
 
     static final Typeface FONT_REGULAR = Typeface.create("sans-serif", Typeface.NORMAL);
     static final Typeface FONT_MEDIUM  = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+    static final Typeface FONT_BOLD    = Typeface.create("sans-serif", Typeface.BOLD);
 
     static final int RADIUS_WIDE_OFF    = 32;
     static final int RADIUS_WIDE_ON     = 20;

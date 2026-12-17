@@ -139,7 +139,8 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         setClipToPadding(true);
         rebuildBackdrop();
 
-        int topPad = Theme.statusBarHeight(c) + Theme.dp(c, 4);
+        // Parent sits below status bar already; use a balanced gap below Maroc Telecom
+        int topPad = Theme.dp(c, 12);
         setPadding(Theme.dp(c, 16), topPad, Theme.dp(c, 16), Theme.dp(c, 8));
 
         // 1A. Normal Header
@@ -150,8 +151,9 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         LinearLayout cc = new LinearLayout(c);
         cc.setOrientation(VERTICAL);
         clockView = new TextClock(c);
-        clockView.setTypeface(Theme.FONT_MEDIUM);
-        clockView.setTextSize(30);
+        clockView.setTypeface(Theme.FONT_BOLD);
+        clockView.setTextSize(31f);
+        clockView.setLetterSpacing(-0.02f);
         clockView.setTextColor(Theme.ON_SURFACE);
         cc.addView(clockView, new LayoutParams(-2, -2));
 
@@ -388,10 +390,10 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     }
 
     private void rebuildBackdrop() {
-        int base = Theme.SCRIM & 0x00FFFFFF;
+        // Keep transparent so One UI 9 live blur flows seamlessly with no seam under status bar
         backdrop = new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[] { (0x50 << 24) | base, (0x1C << 24) | base, (0x40 << 24) | base }
+            new int[] { 0x00000000, 0x00000000 }
         );
         if (!samsungMode) setBackground(backdrop);
     }
@@ -435,16 +437,22 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private void dismissPanelAnimated() {
         if (dismissing) return;
         dismissing = true;
+        animate().cancel();
         animate()
-            .translationY(-Theme.dpf(ctx, 90))
+            .translationY(-Theme.dpf(ctx, 72))
+            .scaleX(0.97f)
+            .scaleY(0.97f)
             .alpha(0f)
-            .setDuration(200)
-            .setInterpolator(new AccelerateInterpolator(1.3f))
+            .setDuration(185)
+            .setInterpolator(new AccelerateInterpolator(1.35f))
             .withEndAction(new Runnable() {
                 @Override
                 public void run() {
+                    setVisibility(View.GONE);
                     collapseShade();
                     setTranslationY(0f);
+                    setScaleX(1f);
+                    setScaleY(1f);
                     setAlpha(1f);
                     dismissing = false;
                 }
@@ -525,27 +533,65 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         mediaCard.stopListening();
     }
 
+    void forceHideInstant() {
+        if (editMode) setEditMode(false);
+        dismissing = false;
+        animate().cancel();
+        setVisibility(View.GONE);
+        setAlpha(1f);
+        setTranslationY(0f);
+        setScaleX(1f);
+        setScaleY(1f);
+    }
+
     void onPanelVisibilityChanged(boolean visible) {
         if (visible && !samsungMode) {
+            dismissing = false;
             applyLivePalette();
             mediaCard.refreshSessions();
             animateOpen();
         } else if (!visible) {
             if (editMode) setEditMode(false);
-            dismissing = false;
+            if (dismissing || getVisibility() != View.VISIBLE) return;
+            dismissing = true;
             animate().cancel();
-            setVisibility(View.INVISIBLE);
-            setAlpha(1f);
-            setTranslationY(0f);
+            animate()
+                .translationY(-Theme.dpf(ctx, 64))
+                .scaleX(0.97f)
+                .scaleY(0.97f)
+                .alpha(0f)
+                .setDuration(185)
+                .setInterpolator(new AccelerateInterpolator(1.35f))
+                .withEndAction(new Runnable() {
+                    @Override
+                    public void run() {
+                        setVisibility(View.GONE);
+                        setTranslationY(0f);
+                        setScaleX(1f);
+                        setScaleY(1f);
+                        setAlpha(1f);
+                        dismissing = false;
+                    }
+                })
+                .start();
         }
     }
 
     private void animateOpen() {
         animate().cancel();
         setAlpha(0f);
-        setTranslationY(0f);
+        setTranslationY(-Theme.dpf(ctx, 18));
+        setScaleX(0.985f);
+        setScaleY(0.985f);
         setVisibility(View.VISIBLE);
-        animate().alpha(1f).setDuration(150).start();
+        animate()
+            .alpha(1f)
+            .translationY(0f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(220)
+            .setInterpolator(new OvershootInterpolator(1.1f))
+            .start();
 
         Theme.overshootIn(headerRow, 0, 280, 18);
 

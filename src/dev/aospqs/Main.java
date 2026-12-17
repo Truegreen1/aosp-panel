@@ -72,7 +72,7 @@ public class Main implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
         if (!SYSTEMUI_PKG.equals(lp.packageName)) return;
-        XposedBridge.log("AOSPQS 1.3 loaded");
+        XposedBridge.log("AOSPQS 1.4 loaded");
 
         XposedBridge.hookAllMethods(
             XposedHelpers.findClass(QS_TILE_CLASS, lp.classLoader),
@@ -206,16 +206,13 @@ public class Main implements IXposedHookLoadPackage {
 
                     if (lockedOrOff) {
                         if (p.getVisibility() != View.GONE) {
-                            p.onPanelVisibilityChanged(false);
-                            p.setVisibility(View.GONE);
+                            p.forceHideInstant();
                         }
                         lastVisible = false;
                     } else if (wantVisible != lastVisible) {
                         lastVisible = wantVisible;
                         p.onPanelVisibilityChanged(wantVisible);
                         XposedBridge.log("AOSPQS visible=" + wantVisible + " locked=false");
-                    } else if (!wantVisible && p.getVisibility() == View.VISIBLE) {
-                        p.setVisibility(View.GONE);
                     }
                 } catch (Throwable t) {
                     XposedBridge.log(t);
@@ -224,7 +221,7 @@ public class Main implements IXposedHookLoadPackage {
             }
         });
 
-        XposedBridge.log("AOSPQS 1.3 panel attached, tiles=" + tiles.size());
+        XposedBridge.log("AOSPQS 1.4 panel attached, tiles=" + tiles.size());
     }
 
     private boolean isLockedOrOff(View root) {

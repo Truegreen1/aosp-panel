@@ -25,5 +25,5 @@ jobs:
       - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:
-          name: aospqs-v1.3
-          path: build/aospqs-v1.3.apk
+          name: aospqs-v1.4
+          path: build/aospqs-v1.4.apk
