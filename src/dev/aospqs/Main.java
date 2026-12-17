@@ -16,18 +16,20 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * LSPosed entry point for AOSP QS (One UI 9).
- * Hooks Samsung's QSTileImpl state refreshes and SecQSPanelComposeRoot attachment,
- * mounting the reusable Material 3 PanelView overlay without modifying Samsung's alpha animations.
+ * Hooks QSTileImpl refreshes, QSFactoryImpl (to create extra tiles not in stock panel),
+ * and SecQSPanelComposeRoot attachment.
  */
 public class Main implements IXposedHookLoadPackage {
     private static final String SYSTEMUI_PKG = "com.android.systemui";
     private static final String QS_TILE_CLASS = "com.android.systemui.qs.tileimpl.QSTileImpl";
+    private static final String QS_FACTORY_CLASS = "com.android.systemui.qs.tileimpl.QSFactoryImpl";
     private static final String SEC_QS_ROOT = "com.android.systemui.samsung.quicksetting.view.SecQSPanelComposeRoot";
 
     private final Map<String, Object> tiles = Collections.synchronizedMap(new LinkedHashMap<String, Object>());
     private final Map<String, String> signatures = new ConcurrentHashMap<String, String>();
     private final Rect tmpRect = new Rect();
 
+    private volatile Object qsFactory;
     private volatile PanelView panel;
     private View notificationStack;
     private float lastRootAlpha = -1f;
@@ -43,6 +45,7 @@ public class Main implements IXposedHookLoadPackage {
                 synchronized (tiles) {
                     copy = new LinkedHashMap<String, Object>(tiles);
                 }
+                p.setQsFactory(qsFactory);
                 p.updateTiles(copy, true);
             } catch (Throwable t) {
                 XposedBridge.log("AOSPQS syncTiles error: " + t);
@@ -53,7 +56,7 @@ public class Main implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
         if (!SYSTEMUI_PKG.equals(lp.packageName)) return;
-        XposedBridge.log("AOSPQS 0.6 loaded");
+        XposedBridge.log("AOSPQS 1.0 loaded");
 
         XposedBridge.hookAllMethods(
             XposedHelpers.findClass(QS_TILE_CLASS, lp.classLoader),
@@ -69,6 +72,24 @@ public class Main implements IXposedHookLoadPackage {
                 }
             }
         );
+
+        // Capture Samsung's QSFactoryImpl so we can create tiles not yet added to stock QS
+        try {
+            Class<?> factoryCls = XposedHelpers.findClass(QS_FACTORY_CLASS, lp.classLoader);
+            XposedBridge.hookAllMethods(factoryCls, "createTile", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    if (p.thisObject != null && qsFactory != p.thisObject) {
+                        qsFactory = p.thisObject;
+                        PanelView pv = panel;
+                        if (pv != null) pv.setQsFactory(qsFactory);
+                        XposedBridge.log("AOSPQS captured QSFactoryImpl");
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log("AOSPQS QSFactoryImpl hook skipped: " + t);
+        }
 
         XposedHelpers.findAndHookMethod(View.class, "onAttachedToWindow", new XC_MethodHook() {
             @Override
@@ -128,6 +149,7 @@ public class Main implements IXposedHookLoadPackage {
                 applyRootAlpha(root, samsungStock || tiles.isEmpty() ? 1f : 0f);
             }
         });
+        panel.setQsFactory(qsFactory);
 
         parent.addView(panel, new ViewGroup.LayoutParams(-1, -1));
         panel.onPanelActivated();
@@ -168,7 +190,7 @@ public class Main implements IXposedHookLoadPackage {
             }
         });
 
-        XposedBridge.log("AOSPQS 0.6 panel attached, tiles=" + tiles.size());
+        XposedBridge.log("AOSPQS 1.0 panel attached, tiles=" + tiles.size());
     }
 
     private void applyRootAlpha(View root, float alpha) {

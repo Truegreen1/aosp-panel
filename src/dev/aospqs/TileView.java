@@ -27,8 +27,8 @@ import de.robv.android.xposed.XposedHelpers;
 import java.lang.reflect.Method;
 
 /**
- * Dual-mode frosted Material 3 Expressive tile with animated morphing,
- * subtle glass edge border, and Edit Mode controls (remove / reorder / resize).
+ * Dual-mode frosted Material 3 Expressive tile with dedicated Edit Mode
+ * Move Left, Move Right, Resize (Wide <-> Compact), and Remove buttons.
  */
 final class TileView extends FrameLayout {
     interface EditCallbacks {
@@ -80,7 +80,7 @@ final class TileView extends FrameLayout {
         if (compact) {
             inner.setPadding(0, 0, 0, 0);
         } else {
-            inner.setPadding(Theme.dp(c, 8), Theme.dp(c, 6), Theme.dp(c, 12), Theme.dp(c, 6));
+            inner.setPadding(Theme.dp(c, 9), Theme.dp(c, 6), Theme.dp(c, 12), Theme.dp(c, 6));
         }
 
         iconWrap = new FrameLayout(c);
@@ -89,7 +89,7 @@ final class TileView extends FrameLayout {
 
         iconView = new ImageView(c);
         iconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        int iconSize = Theme.dp(c, compact ? 22 : 20);
+        int iconSize = Theme.dp(c, compact ? 23 : 20);
         iconWrap.addView(iconView, new LayoutParams(iconSize, iconSize, Gravity.CENTER));
 
         if (compact) {
@@ -126,27 +126,33 @@ final class TileView extends FrameLayout {
 
         addView(inner, new LayoutParams(-1, -1));
 
-        // Edit mode floating pill toolbar
+        // Edit mode controls with an explicit Resize (↔) button
         editOverlay = new LinearLayout(c);
-        editOverlay.setOrientation(LinearLayout.HORIZONTAL);
         editOverlay.setGravity(Gravity.CENTER);
         editOverlay.setVisibility(View.GONE);
 
-        View leftBtn = miniChip(c, Icons.LEFT, 0xCC111616, new OnClickListener() {
+        View leftBtn = miniChip(c, Icons.LEFT, 0xCC111616, compact ? 21 : 26, new OnClickListener() {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                 if (editCb != null) editCb.onMove(spec, -1);
             }
         });
-        View rightBtn = miniChip(c, Icons.RIGHT, 0xCC111616, new OnClickListener() {
+        View rightBtn = miniChip(c, Icons.RIGHT, 0xCC111616, compact ? 21 : 26, new OnClickListener() {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                 if (editCb != null) editCb.onMove(spec, 1);
             }
         });
-        View removeBtn = miniChip(c, Icons.CLOSE, 0xCC9A2E2E, new OnClickListener() {
+        View resizeBtn = miniChip(c, Icons.RESIZE, 0xDD285954, compact ? 21 : 26, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                if (editCb != null) editCb.onToggleSize(spec);
+            }
+        });
+        View removeBtn = miniChip(c, Icons.CLOSE, 0xCC9A2E2E, compact ? 21 : 26, new OnClickListener() {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -154,15 +160,33 @@ final class TileView extends FrameLayout {
             }
         });
 
-        int chipSize = Theme.dp(c, compact ? 22 : 26);
         int gap = Theme.dp(c, 2);
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(chipSize, chipSize);
-        clp.leftMargin = gap;
-        clp.rightMargin = gap;
+        if (compact) {
+            // 2-row micro grid so all 4 buttons fit cleanly with zero overlap
+            editOverlay.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout topR = new LinearLayout(c);
+            topR.setGravity(Gravity.CENTER);
+            LinearLayout botR = new LinearLayout(c);
+            botR.setGravity(Gravity.CENTER);
 
-        editOverlay.addView(leftBtn, clp);
-        editOverlay.addView(rightBtn, new LinearLayout.LayoutParams(clp));
-        editOverlay.addView(removeBtn, new LinearLayout.LayoutParams(clp));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Theme.dp(c, 22), Theme.dp(c, 22));
+            clp.setMargins(gap, gap, gap, gap);
+            topR.addView(leftBtn, new LinearLayout.LayoutParams(clp));
+            topR.addView(rightBtn, new LinearLayout.LayoutParams(clp));
+            botR.addView(resizeBtn, new LinearLayout.LayoutParams(clp));
+            botR.addView(removeBtn, new LinearLayout.LayoutParams(clp));
+
+            editOverlay.addView(topR, new LinearLayout.LayoutParams(-2, -2));
+            editOverlay.addView(botR, new LinearLayout.LayoutParams(-2, -2));
+        } else {
+            editOverlay.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Theme.dp(c, 28), Theme.dp(c, 28));
+            clp.setMargins(gap * 2, 0, gap * 2, 0);
+            editOverlay.addView(leftBtn, new LinearLayout.LayoutParams(clp));
+            editOverlay.addView(rightBtn, new LinearLayout.LayoutParams(clp));
+            editOverlay.addView(resizeBtn, new LinearLayout.LayoutParams(clp));
+            editOverlay.addView(removeBtn, new LinearLayout.LayoutParams(clp));
+        }
 
         addView(editOverlay, new LayoutParams(-1, -1, Gravity.CENTER));
 
@@ -198,19 +222,16 @@ final class TileView extends FrameLayout {
         if (editing == enable) return;
         editing = enable;
         editOverlay.setVisibility(enable ? View.VISIBLE : View.GONE);
-        inner.setAlpha(enable ? 0.35f : 1f);
-        if (enable) {
-            startWiggle();
-        } else {
-            stopWiggle();
-        }
+        inner.setAlpha(enable ? 0.25f : 1f);
+        if (enable) startWiggle();
+        else stopWiggle();
     }
 
     private void startWiggle() {
         stopWiggle();
         float dir = (spec.hashCode() & 1) == 0 ? 1f : -1f;
-        wiggleAnim = ObjectAnimator.ofFloat(this, "rotation", -1.4f * dir, 1.4f * dir);
-        wiggleAnim.setDuration(150);
+        wiggleAnim = ObjectAnimator.ofFloat(this, "rotation", -1.2f * dir, 1.2f * dir);
+        wiggleAnim.setDuration(155);
         wiggleAnim.setRepeatMode(ValueAnimator.REVERSE);
         wiggleAnim.setRepeatCount(ValueAnimator.INFINITE);
         wiggleAnim.start();
@@ -255,7 +276,7 @@ final class TileView extends FrameLayout {
             targetRadius = Theme.dpf(getContext(), compact ? Theme.RADIUS_COMPACT_ON : Theme.RADIUS_WIDE_ON);
             targetRipple = Theme.RIPPLE_DARK;
             badgeColor = 0x00000000;
-            strokeColor = 0x33FFFFFF;
+            strokeColor = 0x38FFFFFF;
         } else if (state == 0) {
             targetBg = Theme.SURFACE_DIM;
             targetFg = Theme.ON_SURFACE_DIM;
@@ -305,13 +326,13 @@ final class TileView extends FrameLayout {
 
     private void popBounce() {
         animate().cancel();
-        setScaleX(0.92f);
-        setScaleY(0.92f);
+        setScaleX(0.91f);
+        setScaleY(0.91f);
         animate()
             .scaleX(1f)
             .scaleY(1f)
             .setDuration(260)
-            .setInterpolator(new OvershootInterpolator(1.85f))
+            .setInterpolator(new OvershootInterpolator(1.9f))
             .start();
     }
 
@@ -348,7 +369,7 @@ final class TileView extends FrameLayout {
             Drawable d = (Drawable) XposedHelpers.callMethod(icon, "getDrawable", getContext());
             if (d == null) return;
 
-            int size = Theme.dp(getContext(), compact ? 22 : 20);
+            int size = Theme.dp(getContext(), compact ? 23 : 20);
             Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             Rect oldBounds = d.copyBounds();
             d.setBounds(0, 0, size, size);
@@ -375,12 +396,12 @@ final class TileView extends FrameLayout {
         }
     }
 
-    private static FrameLayout miniChip(Context c, int iconKind, int bgColor, OnClickListener click) {
+    private static FrameLayout miniChip(Context c, int iconKind, int bgColor, int sizeDp, OnClickListener click) {
         FrameLayout f = new FrameLayout(c);
-        f.setBackground(Theme.rippleRounded(c, bgColor, 14, Theme.RIPPLE_LIGHT));
+        f.setBackground(Theme.rippleRounded(c, bgColor, sizeDp * 0.5f, Theme.RIPPLE_LIGHT));
         ImageView iv = new ImageView(c);
-        iv.setImageDrawable(Icons.make(c, iconKind, 0xFFFFFFFF, 12));
-        f.addView(iv, new LayoutParams(Theme.dp(c, 12), Theme.dp(c, 12), Gravity.CENTER));
+        iv.setImageDrawable(Icons.make(c, iconKind, 0xFFFFFFFF, Math.max(10, sizeDp - 10)));
+        f.addView(iv, new LayoutParams(Theme.dp(c, sizeDp - 10), Theme.dp(c, sizeDp - 10), Gravity.CENTER));
         f.setOnClickListener(click);
         return f;
     }

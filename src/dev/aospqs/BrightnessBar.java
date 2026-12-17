@@ -15,16 +15,16 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import de.robv.android.xposed.XposedBridge;
 
 /**
- * Material 3 Expressive (Android 16 QPR1) segmented brightness slider.
- * Renders the rounded active track, crisp vertical pill handle extending past the bar,
- * rounded dark unfilled track, and holds/drags smoothly by locking all ancestor ViewParents
- * and cooling down ContentObserver updates after release.
+ * Material 3 Expressive segmented brightness slider with smart drag intent:
+ * holds & drags smoothly horizontally, but yields immediately if you swipe vertically
+ * off the slider to scroll or close the shade.
  */
 final class BrightnessBar extends LinearLayout {
     private static final int MIN_BRIGHTNESS = 2;
@@ -41,7 +41,6 @@ final class BrightnessBar extends LinearLayout {
     private final ContentObserver observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
         @Override
         public void onChange(boolean selfChange, Uri uri) {
-            // Ignore our own write echoes for 350ms so the thumb never snaps backward
             if (!dragging && SystemClock.uptimeMillis() - lastUserWriteMs > 350L) {
                 syncFromSystem();
             }
@@ -61,7 +60,6 @@ final class BrightnessBar extends LinearLayout {
         sliderLp.rightMargin = Theme.dp(c, 8);
         addView(slider, sliderLp);
 
-        // Compact Auto-brightness toggle button
         autoBtn = new FrameLayout(c);
         autoIcon = new Icons.VectorIcon(Icons.AUTO_BRIGHT, Theme.ON_SURFACE, Theme.dp(c, 20));
         ImageView autoIv = new ImageView(c);
@@ -113,12 +111,9 @@ final class BrightnessBar extends LinearLayout {
         int mode = Settings.System.getInt(
             resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
         boolean isAuto = mode == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC;
-        autoBtn.setBackground(Theme.rippleRounded(
-            getContext(),
-            isAuto ? Theme.ACCENT : Theme.SURFACE,
-            isAuto ? 14 : 21,
-            isAuto ? Theme.RIPPLE_DARK : Theme.RIPPLE_LIGHT
-        ));
+        autoBtn.setBackground(isAuto
+            ? Theme.rippleRounded(getContext(), Theme.ACCENT, 14, Theme.RIPPLE_DARK)
+            : Theme.rippleGlass(getContext(), Theme.SURFACE, 21, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
         autoIcon.setIconColor(isAuto ? Theme.ON_ACCENT : Theme.ON_SURFACE);
     }
 
@@ -147,18 +142,18 @@ final class BrightnessBar extends LinearLayout {
         }
     }
 
-    /**
-     * Exact A16 QPR1 Expressive slider geometry:
-     * [ rounded active bar ]  |  [ rounded dark track ]
-     * Locks every ancestor ViewParent while held so dragging is silky smooth.
-     */
     private final class ExpressiveSlider extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int touchSlop;
         private float fraction = 0.5f;
         private int lastBucket = -1;
+        private float downX, downY;
+        private boolean decided = false;
+        private boolean verticalBail = false;
 
         ExpressiveSlider(Context c) {
             super(c);
+            touchSlop = ViewConfiguration.get(c).getScaledTouchSlop();
             setClickable(true);
         }
 
@@ -183,7 +178,7 @@ final class BrightnessBar extends LinearLayout {
             float outerR = Theme.dpf(c, 12);
             float innerR = Theme.dpf(c, 3.5f);
 
-            float handleW = Theme.dpf(c, dragging ? 5.5f : 4f);
+            float handleW = Theme.dpf(c, dragging ? 6f : 4f);
             float handleH = Theme.dpf(c, dragging ? 50 : 46);
             float handleTop = (h - handleH) * 0.5f;
             float gap = Theme.dpf(c, 5.5f);
@@ -194,43 +189,30 @@ final class BrightnessBar extends LinearLayout {
 
             paint.setStyle(Paint.Style.FILL);
 
-            // Left active rounded track
             float leftEnd = handleX - handleW * 0.5f - gap;
             if (leftEnd > outerR * 0.5f) {
                 paint.setColor(Theme.ACCENT_TRACK);
-                RectF activeRect = new RectF(0, trackTop, leftEnd, trackBottom);
-                canvas.drawRoundRect(activeRect, outerR, outerR, paint);
-                // Square off inner edge slightly like Expressive segments
+                canvas.drawRoundRect(new RectF(0, trackTop, leftEnd, trackBottom), outerR, outerR, paint);
                 if (leftEnd > outerR + innerR) {
-                    canvas.drawRoundRect(
-                        new RectF(leftEnd - outerR, trackTop, leftEnd, trackBottom),
-                        innerR, innerR, paint
-                    );
+                    canvas.drawRoundRect(new RectF(leftEnd - outerR, trackTop, leftEnd, trackBottom), innerR, innerR, paint);
                 }
             }
 
-            // Right inactive rounded track
             float rightStart = handleX + handleW * 0.5f + gap;
             if (rightStart < w - outerR * 0.5f) {
                 paint.setColor(Theme.SURFACE);
-                RectF inactiveRect = new RectF(rightStart, trackTop, w, trackBottom);
-                canvas.drawRoundRect(inactiveRect, outerR, outerR, paint);
+                canvas.drawRoundRect(new RectF(rightStart, trackTop, w, trackBottom), outerR, outerR, paint);
                 if (w - rightStart > outerR + innerR) {
-                    canvas.drawRoundRect(
-                        new RectF(rightStart, trackTop, rightStart + outerR, trackBottom),
-                        innerR, innerR, paint
-                    );
+                    canvas.drawRoundRect(new RectF(rightStart, trackTop, rightStart + outerR, trackBottom), innerR, innerR, paint);
                 }
             }
 
-            // Vertical Expressive handle pill
             paint.setColor(Theme.ACCENT_TRACK);
             canvas.drawRoundRect(
                 new RectF(handleX - handleW * 0.5f, handleTop, handleX + handleW * 0.5f, handleTop + handleH),
                 handleW * 0.5f, handleW * 0.5f, paint
             );
 
-            // Sun icon inside the left end of the active bar
             float iconSize = Theme.dpf(c, 18);
             float cx = Theme.dpf(c, 18);
             float cy = h * 0.5f;
@@ -260,31 +242,38 @@ final class BrightnessBar extends LinearLayout {
         }
 
         @Override
-        public boolean dispatchTouchEvent(MotionEvent e) {
-            int action = e.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN) {
-                Theme.lockAncestors(this, true);
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                Theme.lockAncestors(this, false);
-            }
-            return super.dispatchTouchEvent(e);
-        }
-
-        @Override
         public boolean onTouchEvent(MotionEvent e) {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
+                downX = e.getX();
+                downY = e.getY();
+                decided = false;
+                verticalBail = false;
                 dragging = true;
                 Theme.lockAncestors(this, true);
-                updateFromX(e.getX(), true);
-                invalidate();
                 return true;
             } else if (action == MotionEvent.ACTION_MOVE) {
-                dragging = true;
+                float dx = Math.abs(e.getX() - downX);
+                float dy = Math.abs(e.getY() - downY);
+                if (!decided && (dx > touchSlop || dy > touchSlop)) {
+                    decided = true;
+                    if (dy > dx * 1.35f) {
+                        // User is swiping vertically to scroll/dismiss — yield immediately
+                        verticalBail = true;
+                        dragging = false;
+                        Theme.lockAncestors(this, false);
+                        invalidate();
+                        return false;
+                    }
+                }
+                if (verticalBail) return false;
                 Theme.lockAncestors(this, true);
                 updateFromX(e.getX(), false);
                 return true;
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (!verticalBail && action == MotionEvent.ACTION_UP) {
+                    updateFromX(e.getX(), true);
+                }
                 dragging = false;
                 Theme.lockAncestors(this, false);
                 invalidate();

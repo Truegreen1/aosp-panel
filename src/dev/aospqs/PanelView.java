@@ -16,6 +16,7 @@ import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.animation.OvershootInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -28,13 +29,15 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * Translucent Material 3 Expressive Quick Settings panel sitting directly over
- * One UI 9's live blurred Quick Panel backdrop, with a persistent layout editor.
+ * Translucent Material 3 Expressive Quick Settings panel over One UI 9 live blur,
+ * with QSFactoryImpl tile creation for extra stock tiles not placed in Samsung QS,
+ * smart scroll/dismiss gesture handling, and lively opposing overshoot animations.
  */
 final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     interface ModeListener {
@@ -52,6 +55,18 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         "dnd",
         "alarm", "rotation", "airplane", "battery",
         "hotspot", "location", "nfc", "cast", "screenrecord", "sound", "mute"
+    );
+
+    // Extra standard AOSP / One UI tile specs to probe via QSFactoryImpl
+    private static final List<String> EXTRA_SPECS = Arrays.asList(
+        "wifi", "bt", "cell", "flashlight", "dnd", "rotation", "airplane",
+        "battery", "hotspot", "location", "nfc", "ui_mode_night", "darkmode",
+        "alarm", "cast", "screenrecord", "cameratoggle", "mictoggle",
+        "color_correction", "inversion", "night", "saver", "reduce_brightness",
+        "qr_code_scanner", "onehanded", "font_scaling", "hearing_devices",
+        "wallet", "controls", "SoundMode", "BlueLightFilter", "Nfc", "Hotspot",
+        "UltraPowerSaving", "PowerSaving", "Sync", "Aod", "Dolby", "SmartStay",
+        "ScreenCapture", "ScreenRecorder", "EdgeLighting"
     );
 
     static final class LayoutItem {
@@ -87,6 +102,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private final Map<String, TileView> tileViews = new HashMap<String, TileView>();
     private final Map<String, Object> latestTiles = new HashMap<String, Object>();
     private final List<LayoutItem> activeLayout = new ArrayList<LayoutItem>();
+    private Object qsFactory;
     private String lastLayoutSig = "";
     private boolean samsungMode = false;
     private boolean editMode = false;
@@ -100,10 +116,9 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         setOrientation(VERTICAL);
         setClickable(true);
 
-        // Subtle translucent tint so Samsung's live One UI 9 Quick Panel blur shines right through
         backdrop = new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[] { 0x440B1010, 0x160B1010, 0x360B1010 }
+            new int[] { 0x440B1010, 0x140B1010, 0x360B1010 }
         );
         setBackground(backdrop);
 
@@ -141,7 +156,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         editTitle.setVisibility(View.GONE);
         headerRow.addView(editTitle, new LayoutParams(0, -2, 1f));
 
-        // Normal header buttons: Edit | Settings | Power | Stock
         normalHeaderRight = new LinearLayout(c);
         normalHeaderRight.setOrientation(HORIZONTAL);
         normalHeaderRight.setGravity(Gravity.CENTER_VERTICAL);
@@ -195,7 +209,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         normalHeaderRight.addView(modeChip, new LayoutParams(-2, Theme.dp(c, 34)));
         headerRow.addView(normalHeaderRight, new LayoutParams(-2, -2));
 
-        // Edit header buttons: Reset | Done
         editHeaderRight = new LinearLayout(c);
         editHeaderRight.setOrientation(HORIZONTAL);
         editHeaderRight.setGravity(Gravity.CENTER_VERTICAL);
@@ -264,7 +277,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         gridContainer.setOrientation(VERTICAL);
         bodyContent.addView(gridContainer, new LayoutParams(-1, -2));
 
-        // Edit-only "Tap to add" tray for unused Samsung tiles
         availableSection = new LinearLayout(c);
         availableSection.setOrientation(VERTICAL);
         availableSection.setVisibility(View.GONE);
@@ -272,7 +284,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         avSecLp.topMargin = Theme.dp(c, 18);
 
         TextView avHint = new TextView(c);
-        avHint.setText("Tap tile above to resize  ·  Tap below to add");
+        avHint.setText("Tap \u2194 to resize  \u00b7  Tap below to add tiles");
         avHint.setTypeface(Theme.FONT_MEDIUM);
         avHint.setTextSize(11.5f);
         avHint.setTextColor(Theme.ON_SURFACE_MUTED);
@@ -293,18 +305,49 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         scroller.addView(bodyContent, new FrameLayout.LayoutParams(-1, -2));
         addView(scroller, new LayoutParams(-1, 0, 1f));
 
-        // 3. Bottom handle
+        // 3. Swipe-up-to-close bottom handle
         LinearLayout footer = new LinearLayout(c);
         footer.setGravity(Gravity.CENTER);
-        footer.setPadding(0, Theme.dp(c, 8), 0, Theme.dp(c, 4));
+        footer.setPadding(0, Theme.dp(c, 12), 0, Theme.dp(c, 8));
         handleView = new View(c);
         handleView.setBackground(Theme.rounded(c, 0x66EAF0EF, 2));
-        footer.addView(handleView, new LayoutParams(Theme.dp(c, 36), Theme.dp(c, 4)));
+        footer.addView(handleView, new LayoutParams(Theme.dp(c, 40), Theme.dp(c, 4)));
+        attachSwipeClose(footer);
         addView(footer, new LayoutParams(-1, -2));
+    }
+
+    void setQsFactory(Object factory) {
+        if (factory != null) this.qsFactory = factory;
     }
 
     boolean isSamsungMode() {
         return samsungMode;
+    }
+
+    private void attachSwipeClose(View handleArea) {
+        final int slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
+        handleArea.setOnTouchListener(new OnTouchListener() {
+            float startY;
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    startY = e.getY();
+                    return true;
+                } else if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                    if (startY - e.getY() > slop) {
+                        collapseShade();
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    private void collapseShade() {
+        try {
+            XposedHelpers.callMethod(ctx.getSystemService("statusbar"), "collapsePanels");
+        } catch (Throwable ignored) {}
     }
 
     private void setSamsungMode(boolean enabled) {
@@ -339,13 +382,14 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         editTitle.setVisibility(enable ? View.VISIBLE : View.GONE);
         editHeaderRight.setVisibility(enable ? View.VISIBLE : View.GONE);
         brightnessBar.setVisibility(enable ? View.GONE : View.VISIBLE);
-        mediaCard.setVisibility(enable ? View.GONE : (mediaCard.getTag() != null ? View.VISIBLE : mediaCard.getVisibility()));
         availableSection.setVisibility(enable ? View.VISIBLE : View.GONE);
 
-        rebuildAll(true);
         if (enable) {
+            mediaCard.setVisibility(View.GONE);
+            rebuildAll(true);
             renderAvailablePool();
         } else {
+            rebuildAll(false);
             mediaCard.refreshSessions();
         }
     }
@@ -374,27 +418,57 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         }
     }
 
+    /**
+     * Lively opposing motion entrance:
+     * Header & Brightness expand/drop from above, tile rows cascade with overshoot,
+     * and MediaCard gently floats up from below.
+     */
     private void animateOpen() {
         animate().cancel();
         setAlpha(0f);
         setVisibility(View.VISIBLE);
-        animate().alpha(1f).setDuration(160).start();
+        animate().alpha(1f).setDuration(150).start();
 
-        Theme.overshootIn(headerRow, 0, 290, 16);
-        Theme.overshootIn(brightnessBar, 28, 310, 20);
+        Theme.overshootIn(headerRow, 0, 280, 18);
 
-        long delay = 56;
+        brightnessBar.animate().cancel();
+        brightnessBar.setAlpha(0f);
+        brightnessBar.setScaleX(0.92f);
+        brightnessBar.setTranslationY(-Theme.dpf(ctx, 16));
+        brightnessBar.animate()
+            .alpha(1f).scaleX(1f).translationY(0f)
+            .setStartDelay(22).setDuration(330)
+            .setInterpolator(new OvershootInterpolator(1.38f)).start();
+
+        long delay = 48;
         for (int i = 0; i < gridContainer.getChildCount(); i++) {
-            Theme.overshootIn(gridContainer.getChildAt(i), delay, 330, 22);
-            delay += 24;
+            View row = gridContainer.getChildAt(i);
+            row.animate().cancel();
+            row.setAlpha(0f);
+            row.setTranslationY(-Theme.dpf(ctx, 26));
+            row.setScaleX(0.95f);
+            row.setScaleY(0.95f);
+            row.animate()
+                .alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                .setStartDelay(delay).setDuration(350)
+                .setInterpolator(new OvershootInterpolator(1.42f)).start();
+            delay += 22;
         }
+
         if (mediaCard.getVisibility() == View.VISIBLE) {
-            Theme.overshootIn(mediaCard, delay, 360, 20);
+            mediaCard.animate().cancel();
+            mediaCard.setAlpha(0f);
+            mediaCard.setTranslationY(Theme.dpf(ctx, 22));
+            mediaCard.setScaleX(0.96f);
+            mediaCard.setScaleY(0.96f);
+            mediaCard.animate()
+                .alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                .setStartDelay(delay).setDuration(380)
+                .setInterpolator(new OvershootInterpolator(1.25f)).start();
         }
     }
 
     void updateTiles(Map<String, Object> tilesSnapshot, boolean animate) {
-        latestTiles.clear();
         for (Map.Entry<String, Object> entry : tilesSnapshot.entrySet()) {
             try {
                 Object state = XposedHelpers.callMethod(entry.getValue(), "getState");
@@ -405,9 +479,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
             } catch (Throwable ignored) {}
         }
 
-        if (activeLayout.isEmpty()) {
-            loadOrInitLayout();
-        }
+        if (activeLayout.isEmpty()) loadOrInitLayout();
 
         String sig = buildLayoutSig();
         if (!sig.equals(lastLayoutSig)) {
@@ -432,16 +504,13 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
                 activeLayout.add(new LayoutItem(spec, compact));
             }
         }
-        if (activeLayout.isEmpty()) {
-            initDefaultLayout();
-        }
+        if (activeLayout.isEmpty()) initDefaultLayout();
     }
 
     private void initDefaultLayout() {
         activeLayout.clear();
         List<String> sorted = sortByPriority(new ArrayList<String>(latestTiles.keySet()));
         for (int i = 0; i < sorted.size(); i++) {
-            // Row 0: [wide, wide] | Row 1: [compact, compact, wide] | Row 2+: [compact...]
             boolean compact = !(i == 0 || i == 1 || i == 4);
             activeLayout.add(new LayoutItem(sorted.get(i), compact));
         }
@@ -475,7 +544,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         return sb.toString();
     }
 
-    // --- TileView.EditCallbacks ---
     @Override
     public void onRemove(String spec) {
         for (int i = 0; i < activeLayout.size(); i++) {
@@ -519,9 +587,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         rebuildAll(false);
     }
 
-    /**
-     * Packs active tiles cleanly into 4-column rows (wide = 2 units, compact = 1 unit).
-     */
     private void rebuildAll(boolean bounce) {
         gridContainer.removeAllViews();
         int gap = Theme.dp(ctx, 5);
@@ -546,14 +611,11 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
             lp.setMargins(used == 0 ? 0 : gap, 0, used + span == 4 ? 0 : gap, 0);
             row.addView(tv, lp);
             used += span;
-            if (bounce) {
-                Theme.overshootIn(tv, 0, 260, 12);
-            }
+            if (bounce) Theme.overshootIn(tv, 0, 260, 10);
         }
         if (row != null && used < 4) {
             row.addView(new View(ctx), new LayoutParams(0, rowH, 4 - used));
         }
-
         bindVisibleTiles(false);
     }
 
@@ -570,15 +632,61 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         }
     }
 
-    private void renderAvailablePool() {
-        availableGrid.removeAllViews();
+    /**
+     * Collects ALL available specs: already-hooked tiles + Samsung's stock list + curated extras.
+     */
+    private List<String> discoverAvailableSpecs() {
         Set<String> inUse = new HashSet<String>();
         for (LayoutItem it : activeLayout) inUse.add(it.spec);
 
-        List<String> pool = new ArrayList<String>();
+        Set<String> candidates = new LinkedHashSet<String>();
         for (String spec : latestTiles.keySet()) {
-            if (!inUse.contains(spec)) pool.add(spec);
+            if (!inUse.contains(spec)) candidates.add(spec);
         }
+
+        if (qsFactory != null) {
+            // Read SystemUI's stock tile list resource
+            int resId = ctx.getResources().getIdentifier("quick_settings_tiles_stock", "string", "com.android.systemui");
+            if (resId > 0) {
+                try {
+                    String stock = ctx.getResources().getString(resId);
+                    if (stock != null) {
+                        for (String s : stock.split(",")) {
+                            String trimmed = s.trim();
+                            if (trimmed.length() > 0 && !inUse.contains(trimmed)) {
+                                candidates.add(trimmed);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            for (String extra : EXTRA_SPECS) {
+                if (!inUse.contains(extra)) candidates.add(extra);
+            }
+        }
+        return new ArrayList<String>(candidates);
+    }
+
+    private Object tryCreateTile(String spec) {
+        Object existing = latestTiles.get(spec);
+        if (existing != null) return existing;
+        if (qsFactory == null) return null;
+        try {
+            Object created = XposedHelpers.callMethod(qsFactory, "createTile", spec);
+            if (created != null) {
+                try { XposedHelpers.callMethod(created, "refreshState"); } catch (Throwable ignored) {}
+                latestTiles.put(spec, created);
+                return created;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("AOSPQS createTile(" + spec + ") failed: " + t);
+        }
+        return null;
+    }
+
+    private void renderAvailablePool() {
+        availableGrid.removeAllViews();
+        List<String> pool = discoverAvailableSpecs();
 
         if (pool.isEmpty()) {
             TextView empty = new TextView(ctx);
@@ -602,12 +710,12 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
             final String spec = pool.get(i);
             Object tile = latestTiles.get(spec);
             View chip = createAvailableChip(spec, tile);
-            LayoutParams lp = new LayoutParams(0, Theme.dp(ctx, 50), 1f);
+            LayoutParams lp = new LayoutParams(0, Theme.dp(ctx, 48), 1f);
             lp.setMargins(i % 2 == 0 ? 0 : gap, 0, i % 2 == 0 ? gap : 0, 0);
             row.addView(chip, lp);
         }
         if (pool.size() % 2 == 1 && row != null) {
-            row.addView(new View(ctx), new LayoutParams(0, Theme.dp(ctx, 50), 1f));
+            row.addView(new View(ctx), new LayoutParams(0, Theme.dp(ctx, 48), 1f));
         }
     }
 
@@ -618,33 +726,35 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         chip.setPadding(Theme.dp(ctx, 12), 0, Theme.dp(ctx, 10), 0);
         chip.setBackground(Theme.rippleGlass(ctx, Theme.SURFACE, 22, Theme.GLASS_BORDER, Theme.RIPPLE_LIGHT));
 
-        CharSequence label = spec;
-        try {
-            Object state = XposedHelpers.callMethod(tile, "getState");
-            Object lbl = safeField(state, "label");
-            if (lbl != null) label = lbl.toString();
+        CharSequence label = prettifySpec(spec);
+        if (tile != null) {
+            try {
+                Object state = XposedHelpers.callMethod(tile, "getState");
+                Object lbl = safeField(state, "label");
+                if (lbl != null && lbl.toString().trim().length() > 0) label = lbl.toString();
 
-            Object supplier = safeField(state, "iconSupplier");
-            Object icon = supplier == null ? null : XposedHelpers.callMethod(supplier, "get");
-            if (icon == null) icon = safeField(state, "icon");
-            if (icon != null) {
-                Drawable d = (Drawable) XposedHelpers.callMethod(icon, "getDrawable", ctx);
-                if (d != null) {
-                    int size = Theme.dp(ctx, 18);
-                    Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
-                    Rect old = d.copyBounds();
-                    d.setBounds(0, 0, size, size);
-                    d.draw(new Canvas(bmp));
-                    d.setBounds(old);
-                    ImageView iv = new ImageView(ctx);
-                    iv.setImageBitmap(bmp);
-                    iv.setColorFilter(Theme.ON_SURFACE, PorterDuff.Mode.SRC_IN);
-                    LayoutParams ilp = new LayoutParams(size, size);
-                    ilp.rightMargin = Theme.dp(ctx, 8);
-                    chip.addView(iv, ilp);
+                Object supplier = safeField(state, "iconSupplier");
+                Object icon = supplier == null ? null : XposedHelpers.callMethod(supplier, "get");
+                if (icon == null) icon = safeField(state, "icon");
+                if (icon != null) {
+                    Drawable d = (Drawable) XposedHelpers.callMethod(icon, "getDrawable", ctx);
+                    if (d != null) {
+                        int size = Theme.dp(ctx, 18);
+                        Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                        Rect old = d.copyBounds();
+                        d.setBounds(0, 0, size, size);
+                        d.draw(new Canvas(bmp));
+                        d.setBounds(old);
+                        ImageView iv = new ImageView(ctx);
+                        iv.setImageBitmap(bmp);
+                        iv.setColorFilter(Theme.ON_SURFACE, PorterDuff.Mode.SRC_IN);
+                        LayoutParams ilp = new LayoutParams(size, size);
+                        ilp.rightMargin = Theme.dp(ctx, 8);
+                        chip.addView(iv, ilp);
+                    }
                 }
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
 
         TextView tv = new TextView(ctx);
         tv.setText(label);
@@ -664,13 +774,25 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                activeLayout.add(new LayoutItem(spec, true));
-                saveLayout();
-                rebuildAll(false);
-                renderAvailablePool();
+                Object created = tryCreateTile(spec);
+                if (created != null) {
+                    activeLayout.add(new LayoutItem(spec, true));
+                    saveLayout();
+                    rebuildAll(false);
+                    renderAvailablePool();
+                } else {
+                    v.animate().alpha(0.35f).setDuration(150).start();
+                }
             }
         });
         return chip;
+    }
+
+    private static String prettifySpec(String spec) {
+        if (spec == null) return "";
+        String s = spec.replace('_', ' ');
+        if (s.length() == 0) return s;
+        return Character.toUpperCase(s.charAt(0)) + s.substring(1);
     }
 
     private LinearLayout newRow() {
@@ -718,7 +840,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private void openSettings() {
         try {
             ctx.startActivity(new Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            XposedHelpers.callMethod(ctx.getSystemService("statusbar"), "collapsePanels");
+            collapseShade();
         } catch (Throwable t) {
             XposedBridge.log("AOSPQS openSettings failed: " + t);
         }
@@ -726,10 +848,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
 
     private void openPowerMenu() {
         try {
-            Object statusBar = ctx.getSystemService("statusbar");
-            try {
-                XposedHelpers.callMethod(statusBar, "collapsePanels");
-            } catch (Throwable ignored) {}
+            collapseShade();
             Intent i = new Intent("android.intent.action.GLOBAL_ACTIONS");
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(i);
@@ -758,6 +877,10 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         }
     }
 
+    /**
+     * Never locks ancestors on ACTION_DOWN; only claims vertical scroll gestures
+     * when the user actually drags in a direction that has scrollable room.
+     */
     private static final class QsScrollView extends ScrollView {
         private final int touchSlop;
         private float downY;
@@ -772,9 +895,6 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
             int action = ev.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
                 downY = ev.getY();
-                if (canScrollVertically(1) || canScrollVertically(-1)) {
-                    Theme.lockAncestors(this, true);
-                }
             } else if (action == MotionEvent.ACTION_MOVE) {
                 float dy = ev.getY() - downY;
                 boolean canScroll = (dy < -touchSlop && canScrollVertically(1))
