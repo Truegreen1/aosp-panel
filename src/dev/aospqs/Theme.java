@@ -1,7 +1,5 @@
 package dev.aospqs;
 
-import android.animation.Animator;
-import android.animation.AnimatorListenerAdapter;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
@@ -10,43 +8,46 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewParent;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 
 /**
- * Pixel OS / Material 3 dark OLED palette and animation helpers.
- * Uses only Android API 23+ framework classes for zero-dependency builds.
+ * Material 3 Expressive (Android 16 QPR1) dark slate & soft mint-teal palette
+ * with springy overshoot animations and ancestor touch-locking helpers.
  */
 final class Theme {
-    // Deep OLED Pixel quick settings scrim & tonal surfaces
-    static final int SCRIM             = 0xF507090C;
-    static final int SURFACE           = 0xFF1F232B;
-    static final int SURFACE_ALT       = 0xFF282D37;
-    static final int SURFACE_DIM       = 0xFF14171C;
+    // Frosted dark slate scrim & tonal surfaces (inspired by A16 QPR1 Expressive)
+    static final int SCRIM             = 0xE6111616;
+    static final int SURFACE           = 0xFF232A2A;
+    static final int SURFACE_ALT       = 0xFF2E3636;
+    static final int SURFACE_DIM       = 0xFF1A2020;
 
-    // Accent colors (Material You Pixel blue)
-    static final int ACCENT            = 0xFFA8C7FA;
-    static final int ON_ACCENT         = 0xFF062E6F;
-    static final int ON_ACCENT_SOFT    = 0xFFD8E6FF;
+    // Soft mint-teal Material 3 Expressive accent
+    static final int ACCENT            = 0xFFAADAD3;
+    static final int ACCENT_TRACK      = 0xFFAADAD3;
+    static final int ON_ACCENT         = 0xFF0A2E2B;
+    static final int ON_ACCENT_SOFT    = 0xFFD9F0EC;
 
     // Text & icon colors
-    static final int ON_SURFACE        = 0xFFECEEF2;
-    static final int ON_SURFACE_MUTED  = 0xFFA2A8B4;
-    static final int ON_SURFACE_DIM    = 0xFF666C78;
+    static final int ON_SURFACE        = 0xFFEAF0EF;
+    static final int ON_SURFACE_MUTED  = 0xFF9EB0AE;
+    static final int ON_SURFACE_DIM    = 0xFF667573;
 
     // Ripple tints
     static final int RIPPLE_LIGHT      = 0x2EFFFFFF;
-    static final int RIPPLE_DARK       = 0x24062E6F;
+    static final int RIPPLE_DARK       = 0x260A2E2B;
 
     // Shared typefaces
     static final Typeface FONT_REGULAR = Typeface.create("sans-serif", Typeface.NORMAL);
     static final Typeface FONT_MEDIUM  = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
-    // Corner radii (dp) — tuned to Pixel OS 15/16 proportions
-    static final int RADIUS_TILE_OFF   = 32;
-    static final int RADIUS_TILE_ON    = 20;
+    // Expressive corner radii (dp)
+    static final int RADIUS_WIDE_OFF   = 32;
+    static final int RADIUS_WIDE_ON    = 20;
+    static final int RADIUS_COMPACT_OFF = 30;
+    static final int RADIUS_COMPACT_ON  = 18;
     static final int RADIUS_CARD       = 26;
-    static final int RADIUS_PILL       = 26;
     static final int RADIUS_CHIP       = 18;
 
     private Theme() {}
@@ -81,15 +82,15 @@ final class Theme {
                     v.animate()
                         .scaleX(pressedScale)
                         .scaleY(pressedScale)
-                        .setDuration(85)
+                        .setDuration(80)
                         .setInterpolator(new DecelerateInterpolator())
                         .start();
                 } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     v.animate()
                         .scaleX(1f)
                         .scaleY(1f)
-                        .setDuration(210)
-                        .setInterpolator(new OvershootInterpolator(1.2f))
+                        .setDuration(240)
+                        .setInterpolator(new OvershootInterpolator(1.5f))
                         .start();
                 }
                 return false;
@@ -97,18 +98,36 @@ final class Theme {
         });
     }
 
-    static void fadeIn(View v, long duration) {
+    /**
+     * Staggered Expressive overshoot drop-in animation for panel sections and rows.
+     */
+    static void overshootIn(View v, long delayMs, long durationMs, float offsetDp) {
         v.animate().cancel();
         v.setAlpha(0f);
-        v.setTranslationY(-dpf(v.getContext(), 6));
-        v.setVisibility(View.VISIBLE);
+        v.setTranslationY(-dpf(v.getContext(), offsetDp));
+        v.setScaleX(0.97f);
+        v.setScaleY(0.97f);
         v.animate()
             .alpha(1f)
             .translationY(0f)
-            .setDuration(duration)
-            .setInterpolator(new DecelerateInterpolator(1.6f))
-            .setListener(null)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setStartDelay(delayMs)
+            .setDuration(durationMs)
+            .setInterpolator(new OvershootInterpolator(1.28f))
             .start();
+    }
+
+    /**
+     * Walks all ancestor ViewParents to stop Samsung's shade and ScrollView from
+     * stealing active horizontal/vertical drag gestures.
+     */
+    static void lockAncestors(View v, boolean disallow) {
+        ViewParent p = v.getParent();
+        while (p != null) {
+            p.requestDisallowInterceptTouchEvent(disallow);
+            p = p.getParent();
+        }
     }
 
     static int statusBarHeight(Context c) {

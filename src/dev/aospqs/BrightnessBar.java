@@ -5,11 +5,11 @@ import android.content.Context;
 import android.database.ContentObserver;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.RectF;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -21,26 +21,30 @@ import android.widget.LinearLayout;
 import de.robv.android.xposed.XposedBridge;
 
 /**
- * Custom Canvas-drawn Pixel OS brightness pill slider.
- * Renders the full 52dp pill height (avoiding Android SeekBar's maxHeight squash bug),
- * smoothly clips a dual-tone sun icon right at the fill boundary, and pairs with an
- * auto-brightness toggle button and live ContentObserver sync.
+ * Material 3 Expressive (Android 16 QPR1) segmented brightness slider.
+ * Renders the rounded active track, crisp vertical pill handle extending past the bar,
+ * rounded dark unfilled track, and holds/drags smoothly by locking all ancestor ViewParents
+ * and cooling down ContentObserver updates after release.
  */
 final class BrightnessBar extends LinearLayout {
     private static final int MIN_BRIGHTNESS = 2;
     private static final int MAX_BRIGHTNESS = 255;
 
-    private final PillSlider slider;
+    private final ExpressiveSlider slider;
     private final FrameLayout autoBtn;
     private final Icons.VectorIcon autoIcon;
     private final ContentResolver resolver;
     private boolean dragging = false;
+    private long lastUserWriteMs = 0L;
     private boolean observing = false;
 
     private final ContentObserver observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
         @Override
         public void onChange(boolean selfChange, Uri uri) {
-            if (!dragging) syncFromSystem();
+            // Ignore our own write echoes for 350ms so the thumb never snaps backward
+            if (!dragging && SystemClock.uptimeMillis() - lastUserWriteMs > 350L) {
+                syncFromSystem();
+            }
         }
     };
 
@@ -50,20 +54,20 @@ final class BrightnessBar extends LinearLayout {
         setOrientation(HORIZONTAL);
         setGravity(Gravity.CENTER_VERTICAL);
 
-        int barHeight = Theme.dp(c, 52);
+        int barHeight = Theme.dp(c, 50);
 
-        slider = new PillSlider(c);
+        slider = new ExpressiveSlider(c);
         LayoutParams sliderLp = new LayoutParams(0, barHeight, 1f);
         sliderLp.rightMargin = Theme.dp(c, 8);
         addView(slider, sliderLp);
 
-        // Auto-brightness circular pill button
+        // Compact Auto-brightness toggle button
         autoBtn = new FrameLayout(c);
-        autoIcon = new Icons.VectorIcon(Icons.AUTO_BRIGHT, Theme.ON_SURFACE, Theme.dp(c, 22));
+        autoIcon = new Icons.VectorIcon(Icons.AUTO_BRIGHT, Theme.ON_SURFACE, Theme.dp(c, 20));
         ImageView autoIv = new ImageView(c);
         autoIv.setImageDrawable(autoIcon);
         autoBtn.addView(autoIv, new FrameLayout.LayoutParams(
-            Theme.dp(c, 22), Theme.dp(c, 22), Gravity.CENTER));
+            Theme.dp(c, 20), Theme.dp(c, 20), Gravity.CENTER));
         Theme.attachPressScale(autoBtn, 0.90f);
         autoBtn.setOnClickListener(new OnClickListener() {
             @Override
@@ -72,7 +76,8 @@ final class BrightnessBar extends LinearLayout {
                 toggleAutoBrightness();
             }
         });
-        addView(autoBtn, new LayoutParams(barHeight, barHeight));
+        int btnSize = Theme.dp(c, 42);
+        addView(autoBtn, new LayoutParams(btnSize, btnSize));
 
         syncFromSystem();
     }
@@ -100,6 +105,7 @@ final class BrightnessBar extends LinearLayout {
     }
 
     void syncFromSystem() {
+        if (dragging) return;
         int val = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128);
         val = Math.max(MIN_BRIGHTNESS, Math.min(MAX_BRIGHTNESS, val));
         slider.setFraction((float) val / (float) MAX_BRIGHTNESS);
@@ -110,13 +116,14 @@ final class BrightnessBar extends LinearLayout {
         autoBtn.setBackground(Theme.rippleRounded(
             getContext(),
             isAuto ? Theme.ACCENT : Theme.SURFACE,
-            Theme.RADIUS_PILL,
+            isAuto ? 14 : 21,
             isAuto ? Theme.RIPPLE_DARK : Theme.RIPPLE_LIGHT
         ));
         autoIcon.setIconColor(isAuto ? Theme.ON_ACCENT : Theme.ON_SURFACE);
     }
 
     private void writeBrightness(float fraction) {
+        lastUserWriteMs = SystemClock.uptimeMillis();
         int val = Math.round(fraction * MAX_BRIGHTNESS);
         val = Math.max(MIN_BRIGHTNESS, Math.min(MAX_BRIGHTNESS, val));
         try {
@@ -141,21 +148,22 @@ final class BrightnessBar extends LinearLayout {
     }
 
     /**
-     * Full-height Canvas pill slider with rounded clip mask and dual-tone sun icon.
+     * Exact A16 QPR1 Expressive slider geometry:
+     * [ rounded active bar ]  |  [ rounded dark track ]
+     * Locks every ancestor ViewParent while held so dragging is silky smooth.
      */
-    private final class PillSlider extends View {
+    private final class ExpressiveSlider extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path clipPath = new Path();
-        private final RectF rect = new RectF();
         private float fraction = 0.5f;
         private int lastBucket = -1;
 
-        PillSlider(Context c) {
+        ExpressiveSlider(Context c) {
             super(c);
+            setClickable(true);
         }
 
         void setFraction(float f) {
-            float clamped = Math.max(0f, Math.min(1f, f));
+            float clamped = Math.max(0.02f, Math.min(1f, f));
             if (Math.abs(clamped - fraction) > 0.001f) {
                 fraction = clamped;
                 invalidate();
@@ -168,55 +176,78 @@ final class BrightnessBar extends LinearLayout {
             float h = getHeight();
             if (w <= 0 || h <= 0) return;
 
-            float r = h * 0.5f;
-            rect.set(0, 0, w, h);
+            Context c = getContext();
+            float trackH = Theme.dpf(c, 36);
+            float trackTop = (h - trackH) * 0.5f;
+            float trackBottom = trackTop + trackH;
+            float outerR = Theme.dpf(c, 12);
+            float innerR = Theme.dpf(c, 3.5f);
 
-            // Clip entire slider to exact capsule shape
-            clipPath.reset();
-            clipPath.addRoundRect(rect, r, r, Path.Direction.CW);
-            canvas.save();
-            canvas.clipPath(clipPath);
+            float handleW = Theme.dpf(c, dragging ? 5.5f : 4f);
+            float handleH = Theme.dpf(c, dragging ? 50 : 46);
+            float handleTop = (h - handleH) * 0.5f;
+            float gap = Theme.dpf(c, 5.5f);
 
-            // Unfilled track
+            float minX = Theme.dpf(c, 22);
+            float maxX = w - Theme.dpf(c, 10);
+            float handleX = minX + (maxX - minX) * fraction;
+
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(Theme.SURFACE);
-            canvas.drawRect(rect, paint);
 
-            // Active rounded fill (always keeps at least one circle width visible like Pixel OS)
-            float fillEnd = Math.max(h, fraction * w);
-            paint.setColor(Theme.ACCENT);
-            canvas.drawRoundRect(new RectF(0, 0, fillEnd, h), r, r, paint);
+            // Left active rounded track
+            float leftEnd = handleX - handleW * 0.5f - gap;
+            if (leftEnd > outerR * 0.5f) {
+                paint.setColor(Theme.ACCENT_TRACK);
+                RectF activeRect = new RectF(0, trackTop, leftEnd, trackBottom);
+                canvas.drawRoundRect(activeRect, outerR, outerR, paint);
+                // Square off inner edge slightly like Expressive segments
+                if (leftEnd > outerR + innerR) {
+                    canvas.drawRoundRect(
+                        new RectF(leftEnd - outerR, trackTop, leftEnd, trackBottom),
+                        innerR, innerR, paint
+                    );
+                }
+            }
 
-            // Crisp sun icon at the left end — dark on the filled side, light on the unfilled side
-            float cx = r;
-            float cy = r;
-            float iconSize = h * 0.44f;
+            // Right inactive rounded track
+            float rightStart = handleX + handleW * 0.5f + gap;
+            if (rightStart < w - outerR * 0.5f) {
+                paint.setColor(Theme.SURFACE);
+                RectF inactiveRect = new RectF(rightStart, trackTop, w, trackBottom);
+                canvas.drawRoundRect(inactiveRect, outerR, outerR, paint);
+                if (w - rightStart > outerR + innerR) {
+                    canvas.drawRoundRect(
+                        new RectF(rightStart, trackTop, rightStart + outerR, trackBottom),
+                        innerR, innerR, paint
+                    );
+                }
+            }
 
-            // Draw white sun across whole icon area clipped to unfilled region
-            canvas.save();
-            canvas.clipRect(fillEnd, 0, w, h);
-            drawSun(canvas, cx, cy, iconSize, Theme.ON_SURFACE);
-            canvas.restore();
+            // Vertical Expressive handle pill
+            paint.setColor(Theme.ACCENT_TRACK);
+            canvas.drawRoundRect(
+                new RectF(handleX - handleW * 0.5f, handleTop, handleX + handleW * 0.5f, handleTop + handleH),
+                handleW * 0.5f, handleW * 0.5f, paint
+            );
 
-            // Draw dark blue sun clipped to filled region
-            canvas.save();
-            canvas.clipRect(0, 0, fillEnd, h);
-            drawSun(canvas, cx, cy, iconSize, Theme.ON_ACCENT);
-            canvas.restore();
-
-            canvas.restore();
+            // Sun icon inside the left end of the active bar
+            float iconSize = Theme.dpf(c, 18);
+            float cx = Theme.dpf(c, 18);
+            float cy = h * 0.5f;
+            int iconColor = leftEnd > cx + iconSize * 0.3f ? Theme.ON_ACCENT : Theme.ON_SURFACE;
+            drawSun(canvas, cx, cy, iconSize, iconColor);
         }
 
         private void drawSun(Canvas canvas, float cx, float cy, float s, int color) {
             paint.setColor(color);
             paint.setStyle(Paint.Style.FILL);
-            canvas.drawCircle(cx, cy, s * 0.22f, paint);
+            canvas.drawCircle(cx, cy, s * 0.21f, paint);
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(s * 0.085f);
+            paint.setStrokeWidth(s * 0.088f);
             paint.setStrokeCap(Paint.Cap.ROUND);
             for (int i = 0; i < 8; i++) {
                 double a = i * Math.PI / 4.0;
-                float r1 = s * 0.31f;
+                float r1 = s * 0.30f;
                 float r2 = s * 0.43f;
                 canvas.drawLine(
                     cx + (float) Math.cos(a) * r1,
@@ -229,20 +260,34 @@ final class BrightnessBar extends LinearLayout {
         }
 
         @Override
+        public boolean dispatchTouchEvent(MotionEvent e) {
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                Theme.lockAncestors(this, true);
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                Theme.lockAncestors(this, false);
+            }
+            return super.dispatchTouchEvent(e);
+        }
+
+        @Override
         public boolean onTouchEvent(MotionEvent e) {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
                 dragging = true;
-                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                Theme.lockAncestors(this, true);
                 updateFromX(e.getX(), true);
+                invalidate();
                 return true;
             } else if (action == MotionEvent.ACTION_MOVE) {
-                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                dragging = true;
+                Theme.lockAncestors(this, true);
                 updateFromX(e.getX(), false);
                 return true;
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 dragging = false;
-                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                Theme.lockAncestors(this, false);
+                invalidate();
                 performClick();
                 return true;
             }
@@ -257,7 +302,9 @@ final class BrightnessBar extends LinearLayout {
         private void updateFromX(float x, boolean force) {
             float w = getWidth();
             if (w <= 0) return;
-            float f = Math.max(0.01f, Math.min(1f, x / w));
+            float minX = Theme.dpf(getContext(), 22);
+            float maxX = w - Theme.dpf(getContext(), 10);
+            float f = Math.max(0.01f, Math.min(1f, (x - minX) / Math.max(1f, maxX - minX)));
             if (force || Math.abs(f - fraction) > 0.002f) {
                 fraction = f;
                 invalidate();
