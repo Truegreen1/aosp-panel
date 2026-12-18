@@ -135,47 +135,55 @@ final class TileView extends FrameLayout {
 
         addView(inner, new LayoutParams(-1, -1));
 
-        // Real pull-to-expand / pull-to-shorten resize handle (ONLY shown when selected in Edit Mode)
+        // Real pull-to-expand / pull-to-shorten resize handle (ONLY shown when selected in Edit Mode).
+        // Never calls bringToFront() because that reorders LinearLayout children to the right edge!
         resizeHandle = new FrameLayout(c);
         resizePill = new View(c);
-        resizePill.setBackground(Theme.rounded(c, Theme.ACCENT, 4));
-        resizeHandle.addView(resizePill, new LayoutParams(Theme.dp(c, 6), Theme.dp(c, 26), Gravity.CENTER));
+        GradientDrawable pillBg = Theme.glassRounded(c, Theme.ACCENT, 4, 0xCC0E1414);
+        pillBg.setStroke(Math.max(1, Theme.dp(c, 1f)), 0xCC0E1414);
+        resizePill.setBackground(pillBg);
+        resizeHandle.addView(resizePill, new LayoutParams(Theme.dp(c, 7), Theme.dp(c, 24), Gravity.CENTER));
         resizeHandle.setVisibility(View.GONE);
         resizeHandle.setOnTouchListener(new OnTouchListener() {
             float downX;
             int startW;
+            int cellW;
+            float origWeight;
             boolean crossedThreshold;
+            ValueAnimator springAnim;
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
+                if (!(TileView.this.getLayoutParams() instanceof LinearLayout.LayoutParams)) {
+                    return false;
+                }
+                final LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) TileView.this.getLayoutParams();
                 int a = e.getActionMasked();
                 if (a == MotionEvent.ACTION_DOWN) {
+                    if (springAnim != null) { springAnim.cancel(); springAnim = null; }
                     downX = e.getRawX();
                     startW = Math.max(1, TileView.this.getWidth());
+                    cellW = compact ? startW : Math.max(1, startW / 2);
+                    origWeight = lp.weight > 0f ? lp.weight : (compact ? 1f : 2f);
                     crossedThreshold = false;
                     Theme.lockAncestors(v, true);
-                    TileView.this.bringToFront();
-                    TileView.this.setElevation(Theme.dpf(v.getContext(), 8));
-                    TileView.this.setPivotX(0f);
-                    TileView.this.setPivotY(TileView.this.getHeight() * 0.5f);
-                    resizePill.animate().scaleX(1.35f).scaleY(1.2f).setDuration(90).start();
+                    // Elevate without reordering child index inside LinearLayout
+                    TileView.this.setElevation(Theme.dpf(v.getContext(), 10));
+                    resizePill.animate().scaleX(1.3f).scaleY(1.18f).setDuration(90).start();
                     v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                     return true;
                 } else if (a == MotionEvent.ACTION_MOVE) {
                     float dx = e.getRawX() - downX;
-                    float ratio = dx / (float) startW;
-                    float previewScale;
-                    boolean nowCrossed;
-                    if (compact) {
-                        // Pull RIGHT to expand 1x1 -> 2x1
-                        previewScale = Math.max(0.92f, Math.min(2.05f, 1f + ratio));
-                        nowCrossed = ratio >= 0.40f;
-                    } else {
-                        // Pull LEFT to shorten 2x1 -> 1x1
-                        previewScale = Math.max(0.46f, Math.min(1.06f, 1f + ratio));
-                        nowCrossed = ratio <= -0.26f;
-                    }
-                    TileView.this.setScaleX(previewScale);
+                    int minW = Math.round(cellW * 0.88f);
+                    int maxW = Math.round(cellW * 2.08f);
+                    int newW = Math.max(minW, Math.min(maxW, Math.round(startW + dx)));
+                    // Resize LayoutParams.width directly so corners, icon & label stay razor-sharp
+                    lp.weight = 0f;
+                    lp.width = newW;
+                    TileView.this.setLayoutParams(lp);
+                    boolean nowCrossed = compact
+                        ? (newW >= Math.round(cellW * 1.42f))
+                        : (newW <= Math.round(cellW * 1.50f));
                     if (nowCrossed && !crossedThreshold) {
                         v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                     }
@@ -187,22 +195,40 @@ final class TileView extends FrameLayout {
                     TileView.this.setElevation(0f);
                     boolean commit = (a == MotionEvent.ACTION_UP) && crossedThreshold;
                     if (commit && editCb != null) {
-                        TileView.this.setScaleX(1f);
+                        lp.width = 0;
+                        lp.weight = origWeight;
+                        TileView.this.setLayoutParams(lp);
                         v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                         editCb.onToggleSize(spec);
                     } else {
-                        TileView.this.animate()
-                            .scaleX(1f)
-                            .setDuration(220)
-                            .setInterpolator(new OvershootInterpolator(1.35f))
-                            .start();
+                        final int curW = lp.width > 0 ? lp.width : startW;
+                        springAnim = ValueAnimator.ofInt(curW, startW);
+                        springAnim.setDuration(190);
+                        springAnim.setInterpolator(new OvershootInterpolator(1.3f));
+                        springAnim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                            @Override
+                            public void onAnimationUpdate(ValueAnimator anim) {
+                                lp.width = (Integer) anim.getAnimatedValue();
+                                TileView.this.setLayoutParams(lp);
+                            }
+                        });
+                        springAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+                            @Override
+                            public void onAnimationEnd(android.animation.Animator anim) {
+                                lp.width = 0;
+                                lp.weight = origWeight;
+                                TileView.this.setLayoutParams(lp);
+                                springAnim = null;
+                            }
+                        });
+                        springAnim.start();
                     }
                     return true;
                 }
                 return false;
             }
         });
-        LayoutParams rhLp = new LayoutParams(Theme.dp(c, 28), -1, Gravity.END | Gravity.CENTER_VERTICAL);
+        LayoutParams rhLp = new LayoutParams(Theme.dp(c, 30), -1, Gravity.END | Gravity.CENTER_VERTICAL);
         rhLp.rightMargin = -Theme.dp(c, 10);
         addView(resizeHandle, rhLp);
 
@@ -275,7 +301,7 @@ final class TileView extends FrameLayout {
         this.editing = enable;
         this.selected = enable && isSelected;
         resizeHandle.setVisibility(this.selected ? View.VISIBLE : View.GONE);
-        resizePill.setBackground(Theme.rounded(getContext(), Theme.ACCENT, 4));
+        GradientDrawable pb = Theme.glassRounded(getContext(), Theme.ACCENT, 4, 0xCC0E1414); pb.setStroke(Math.max(1, Theme.dp(getContext(), 1f)), 0xCC0E1414); resizePill.setBackground(pb);
         if (!enable) {
             dragging = false;
             setElevation(0f);
@@ -288,7 +314,7 @@ final class TileView extends FrameLayout {
 
     private void applyBorder() {
         if (selected) {
-            bgDrawable.setStroke(Math.max(2, Theme.dp(getContext(), 2f)), Theme.ACCENT);
+            bgDrawable.setStroke(Math.max(2, Theme.dp(getContext(), 2.5f)), Theme.ACCENT);
         } else {
             bgDrawable.setStroke(Math.max(1, Theme.dp(getContext(), 0.8f)), Theme.GLASS_BORDER);
         }

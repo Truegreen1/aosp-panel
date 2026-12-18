@@ -15,6 +15,11 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.VelocityTracker;
+import android.view.ViewGroup;
+import android.view.ViewPropertyAnimator;
+import android.view.animation.DecelerateInterpolator;
+import java.util.Locale;
 import android.view.ViewConfiguration;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
@@ -123,6 +128,20 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private float dismissStartY = 0f;
     private float dismissStartX = 0f;
     private boolean dismissing = false;
+    private boolean shouldShow = false;
+    private boolean tracking = false, following = false, followVertical = false, startedOnControl = false;
+    private float downX, downY, followBase;
+    private VelocityTracker velocity;
+    private ScrollView editScroller;
+    private final Set<String> badSpecs = new HashSet<String>();
+    private boolean poolPending = false;
+    private int poolRetries = 0;
+    private final Runnable restoreCheck = new Runnable() {
+        @Override
+        public void run() {
+            if (shouldShow && !samsungMode && !dismissing && getVisibility() != View.VISIBLE) animateOpen();
+        }
+    };
 
     PanelView(final Context c, ModeListener listener) {
         super(c);
@@ -152,7 +171,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         cc.setOrientation(VERTICAL);
         clockView = new TextClock(c);
         clockView.setTypeface(Theme.FONT_BOLD);
-        clockView.setTextSize(31f);
+        clockView.setTextSize(32f);
         clockView.setLetterSpacing(-0.02f);
         clockView.setTextColor(Theme.ON_SURFACE);
         cc.addView(clockView, new LayoutParams(-2, -2));
@@ -460,6 +479,121 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
             .start();
     }
 
+    void setShouldShow(boolean show) { shouldShow = show; }
+
+    /** Passive feed of every touch the shade window sees, so the panel follows the finger even when Samsung's shade owns the gesture. */
+    void onShadeTouch(MotionEvent e) {
+        int a = e.getActionMasked();
+        if (a == MotionEvent.ACTION_DOWN) {
+            endTracking();
+            tracking = getVisibility() == View.VISIBLE && !editMode && !samsungMode && !dismissing;
+            if (!tracking) return;
+            downX = e.getRawX();
+            downY = e.getRawY();
+            startedOnControl = hits(brightnessBar, downX, downY) || hits(mediaCard, downX, downY);
+            velocity = VelocityTracker.obtain();
+            velocity.addMovement(e);
+            return;
+        }
+        if (!tracking || velocity == null) return;
+        velocity.addMovement(e);
+        if (a == MotionEvent.ACTION_MOVE) {
+            float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
+            if (!following) {
+                if (dy < -touchSlop && -dy > Math.abs(dx) * 1.2f && !scroller.canScrollVertically(1)) {
+                    following = true; followVertical = true; followBase = dy;
+                } else if (!startedOnControl && Math.abs(dx) > touchSlop * 2 && Math.abs(dx) > Math.abs(dy) * 1.5f) {
+                    following = true; followVertical = false; followBase = dx;
+                }
+            }
+            if (following) {
+                animate().cancel();
+                if (followVertical) {
+                    float t = Math.min(0f, dy - followBase);
+                    setTranslationY(t);
+                    setAlpha(1f - Math.min(1f, -t / Math.max(1f, getHeight() * 0.45f)));
+                } else {
+                    float t = dx - followBase;
+                    setTranslationX(t);
+                    setAlpha(1f - Math.min(1f, Math.abs(t) / Math.max(1f, getWidth() * 0.6f)));
+                }
+            }
+        } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+            finishFollow(a == MotionEvent.ACTION_UP);
+        }
+    }
+
+    private static boolean hits(View v, float x, float y) {
+        if (v.getVisibility() != View.VISIBLE) return false;
+        int[] l = new int[2];
+        v.getLocationOnScreen(l);
+        return x >= l[0] && x <= l[0] + v.getWidth() && y >= l[1] && y <= l[1] + v.getHeight();
+    }
+
+    private void endTracking() {
+        tracking = false;
+        following = false;
+        if (velocity != null) { velocity.recycle(); velocity = null; }
+    }
+
+    private void finishFollow(boolean up) {
+        boolean was = following, vertical = followVertical;
+        float vx = 0f, vy = 0f;
+        if (velocity != null) {
+            velocity.computeCurrentVelocity(1000);
+            vx = velocity.getXVelocity();
+            vy = velocity.getYVelocity();
+        }
+        endTracking();
+        if (!was) return;
+        float fling = ViewConfiguration.get(ctx).getScaledMinimumFlingVelocity() * 4f;
+        boolean leave = up && (vertical
+            ? (vy < -fling || getTranslationY() < -getHeight() * 0.25f)
+            : (Math.abs(vx) > fling * 1.5f || Math.abs(getTranslationX()) > getWidth() * 0.3f));
+        animate().cancel();
+        if (!leave) {
+            animate().translationX(0f).translationY(0f).alpha(1f)
+                .setDuration(200).setInterpolator(new DecelerateInterpolator(1.6f)).start();
+            return;
+        }
+        dismissing = true;
+        long dur;
+        ViewPropertyAnimator anim = animate().alpha(0f)
+            .setInterpolator(new DecelerateInterpolator(1.3f));
+        if (vertical) {
+            float curY = getTranslationY();
+            float speed = Math.abs(vy);
+            float momentum = Math.max(Theme.dpf(ctx, 220), Math.min(getHeight() * 0.65f, speed * 0.24f));
+            dur = (long) Math.max(150, Math.min(260, 260f - (speed / 4500f) * 110f));
+            anim.translationY(curY - momentum).setDuration(dur);
+        } else {
+            float tx = getTranslationX();
+            float dir = Math.abs(vx) > 200f ? Math.signum(vx) : (tx >= 0 ? 1f : -1f);
+            float speed = Math.abs(vx);
+            float momentumX = Math.max(Theme.dpf(ctx, 180), Math.min(getWidth() * 0.65f, speed * 0.22f));
+            dur = (long) Math.max(150, Math.min(240, 240f - (speed / 4500f) * 90f));
+            anim.translationX(tx + dir * momentumX).setDuration(dur);
+        }
+        anim.withEndAction(new Runnable() {
+            @Override
+            public void run() { finishHidden(); }
+        }).start();
+        if (vertical) collapseShade();
+        // If Samsung's shade did not follow us out, bring the panel back
+        removeCallbacks(restoreCheck);
+        postDelayed(restoreCheck, 700);
+    }
+
+    private void finishHidden() {
+        setVisibility(View.GONE);
+        setTranslationX(0f);
+        setTranslationY(0f);
+        setScaleX(1f);
+        setScaleY(1f);
+        setAlpha(1f);
+        dismissing = false;
+    }
+
     private void collapseShade() {
         try {
             XposedHelpers.callMethod(ctx.getSystemService("statusbar"), "collapsePanels");
@@ -489,35 +623,71 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
         if (modeListener != null) modeListener.onModeChanged(enabled);
     }
 
+    private void detach(View v) {
+        if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
+    }
+
     private void setEditMode(boolean enable) {
         if (editMode == enable) return;
         editMode = enable;
         draggingSpec = null;
         selectedSpec = null;
+        poolRetries = 0;
 
         headerRow.setVisibility(enable ? View.GONE : View.VISIBLE);
         editTopBar.setVisibility(enable ? View.VISIBLE : View.GONE);
-        editTitleBlock.setVisibility(enable ? View.VISIBLE : View.GONE);
-        brightnessBar.setVisibility(enable ? View.GONE : View.VISIBLE);
-        availableCard.setVisibility(enable ? View.VISIBLE : View.GONE);
+        editTopBar.setElevation(0f);
+        detach(editTitleBlock);
+        detach(gridContainer);
+        detach(availableCard);
+        LayoutParams cardLp = new LayoutParams(-1, -2);
+        cardLp.topMargin = Theme.dp(ctx, 16);
 
-        scroller.scrollTo(0, 0);
         if (enable) {
-            // Draw rounded accent frame around the active grid (exact A16 QPR1 look)
+            // A fresh page every time, so nothing stale can overlap the toolbar
+            int pad = Theme.dp(ctx, 10);
             GradientDrawable frameBg = Theme.glassRounded(
-                ctx, (Theme.SURFACE & 0x00FFFFFF) | 0x44000000, 26, Theme.ACCENT);
-            frameBg.setStroke(Math.max(2, Theme.dp(ctx, 1.5f)), Theme.ACCENT);
-            gridFrame.setBackground(frameBg);
-            gridFrame.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 10), Theme.dp(ctx, 10), Theme.dp(ctx, 10));
-            availableCard.setBackground(Theme.glassRounded(ctx, Theme.SURFACE, 24, Theme.GLASS_BORDER));
+                ctx, (Theme.SURFACE & 0x00FFFFFF) | 0x52000000, 28, Theme.ACCENT);
+            frameBg.setStroke(Math.max(2, Theme.dp(ctx, 1.6f)), Theme.ACCENT);
+            LinearLayout frame = new LinearLayout(ctx);
+            frame.setOrientation(VERTICAL);
+            frame.setBackground(frameBg);
+            frame.setPadding(pad, pad, pad, pad);
+            frame.addView(gridContainer, new LayoutParams(-1, -2));
 
-            mediaCard.setVisibility(View.GONE);
+            availableCard.setBackground(Theme.glassRounded(ctx, Theme.SURFACE, 28, Theme.GLASS_BORDER));
+            availableCard.setVisibility(View.VISIBLE);
+            editTitleBlock.setVisibility(View.VISIBLE);
+
+            LinearLayout body = new LinearLayout(ctx);
+            body.setOrientation(VERTICAL);
+            body.setPadding(0, 0, 0, Theme.dp(ctx, 28));
+            body.addView(editTitleBlock, new LayoutParams(-1, -2));
+            body.addView(frame, new LayoutParams(-1, -2));
+            body.addView(availableCard, cardLp);
+
+            editScroller = new QsScrollView(ctx);
+            editScroller.setVerticalScrollBarEnabled(false);
+            editScroller.addView(body, new FrameLayout.LayoutParams(-1, -2));
+            scroller.setVisibility(View.GONE);
+            addView(editScroller, indexOfChild(scroller) + 1, new LayoutParams(-1, 0, 1f));
+
             updateRemoveButton();
             rebuildAll(false);
             renderAvailablePool();
         } else {
-            gridFrame.setBackground(null);
-            gridFrame.setPadding(0, 0, 0, 0);
+            if (editScroller != null) {
+                editScroller.removeAllViews();
+                removeView(editScroller);
+                editScroller = null;
+            }
+            editTitleBlock.setVisibility(View.GONE);
+            availableCard.setVisibility(View.GONE);
+            bodyContent.addView(editTitleBlock, 0, new LayoutParams(-1, -2));
+            gridFrame.addView(gridContainer, new LayoutParams(-1, -2));
+            bodyContent.addView(availableCard, bodyContent.indexOfChild(gridFrame) + 1, cardLp);
+            scroller.setVisibility(View.VISIBLE);
+            scroller.scrollTo(0, 0);
             rebuildAll(false);
             mediaCard.refreshSessions();
         }
@@ -529,12 +699,15 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     }
 
     void onPanelDeactivated() {
+        endTracking();
         brightnessBar.stopObserving();
         mediaCard.stopListening();
     }
 
     void forceHideInstant() {
         if (editMode) setEditMode(false);
+        endTracking();
+        setTranslationX(0f);
         dismissing = false;
         animate().cancel();
         setVisibility(View.GONE);
@@ -555,13 +728,15 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
             if (dismissing || getVisibility() != View.VISIBLE) return;
             dismissing = true;
             animate().cancel();
+            float curY = getTranslationY();
+            float targetY = curY - Theme.dpf(ctx, 220);
             animate()
-                .translationY(-Theme.dpf(ctx, 64))
-                .scaleX(0.97f)
-                .scaleY(0.97f)
+                .translationY(targetY)
+                .scaleX(0.98f)
+                .scaleY(0.98f)
                 .alpha(0f)
-                .setDuration(185)
-                .setInterpolator(new AccelerateInterpolator(1.35f))
+                .setDuration(210)
+                .setInterpolator(new DecelerateInterpolator(1.35f))
                 .withEndAction(new Runnable() {
                     @Override
                     public void run() {
@@ -579,6 +754,7 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
 
     private void animateOpen() {
         animate().cancel();
+        setTranslationX(0f);
         setAlpha(0f);
         setTranslationY(-Theme.dpf(ctx, 18));
         setScaleX(0.985f);
@@ -872,7 +1048,30 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
                 if (!inUse.contains(extra)) candidates.add(extra);
             }
         }
-        return new ArrayList<String>(candidates);
+        // Keep only tiles that really exist, have a label, and are not a duplicate of one already in the panel
+        poolPending = false;
+        Set<String> seenLabels = new HashSet<String>();
+        for (LayoutItem it : activeLayout) seenLabels.add(labelOf(latestTiles.get(it.spec)).toLowerCase(Locale.ROOT));
+        List<String> out = new ArrayList<String>();
+        for (String spec : candidates) {
+            if (badSpecs.contains(spec)) continue;
+            Object tile = tryCreateTile(spec);
+            if (tile == null) { badSpecs.add(spec); continue; }
+            String label = labelOf(tile);
+            if (label.length() == 0) { poolPending = true; continue; }
+            if (seenLabels.add(label.toLowerCase(Locale.ROOT))) out.add(spec);
+        }
+        return out;
+    }
+
+    private String labelOf(Object tile) {
+        if (tile == null) return "";
+        try {
+            Object l = safeField(XposedHelpers.callMethod(tile, "getState"), "label");
+            return l == null ? "" : l.toString().trim();
+        } catch (Throwable t) {
+            return "";
+        }
     }
 
     private Object tryCreateTile(String spec) {
@@ -898,6 +1097,13 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
     private void renderAvailablePool() {
         availableGrid.removeAllViews();
         List<String> pool = discoverAvailableSpecs();
+        if (poolPending && editMode && poolRetries++ < 4) {
+            poolPending = false;
+            postDelayed(new Runnable() {
+                @Override
+                public void run() { if (editMode) renderAvailablePool(); }
+            }, 700);
+        }
 
         if (pool.isEmpty()) {
             TextView empty = new TextView(ctx);
@@ -1129,32 +1335,22 @@ final class PanelView extends LinearLayout implements TileView.EditCallbacks {
 
         @Override
         public boolean dispatchTouchEvent(MotionEvent ev) {
-            if (draggingSpec != null) {
-                return super.dispatchTouchEvent(ev);
-            }
+            if (draggingSpec != null) return super.dispatchTouchEvent(ev);
             int action = ev.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
                 dismissStartY = ev.getRawY();
                 dismissStartX = ev.getRawX();
-                if (hasOverflow()) {
-                    Theme.lockAncestors(this, true);
-                }
-            } else if (action == MotionEvent.ACTION_MOVE && !editMode) {
+                // Claim the gesture up front only if there is something to scroll
+                Theme.lockAncestors(this, hasOverflow());
+            } else if (action == MotionEvent.ACTION_MOVE) {
                 float dy = ev.getRawY() - dismissStartY;
-                float dx = Math.abs(ev.getRawX() - dismissStartX);
-                boolean vertical = Math.abs(dy) > touchSlop && Math.abs(dy) > dx * 1.25f;
-                if (vertical) {
-                    if (dy < 0) {
-                        if (hasOverflow() && canScrollVertically(1)) {
-                            Theme.lockAncestors(this, true);
-                        } else if (Math.abs(dy) > Theme.dpf(ctx, 56)) {
-                            Theme.lockAncestors(this, false);
-                            dismissPanelAnimated();
-                            return true;
-                        }
-                    } else {
-                        Theme.lockAncestors(this, hasOverflow() && canScrollVertically(-1));
-                    }
+                float dx = ev.getRawX() - dismissStartX;
+                if (Math.abs(dx) > touchSlop && Math.abs(dx) > Math.abs(dy) * 1.25f) {
+                    // Sideways swipe: hand it back to the shade so it can switch panels
+                    Theme.lockAncestors(this, false);
+                } else if (Math.abs(dy) > touchSlop && Math.abs(dy) > Math.abs(dx) * 1.25f) {
+                    // Swiping up past the end of the list closes the panel, so don't lock it in
+                    Theme.lockAncestors(this, dy < 0 ? canScrollVertically(1) : canScrollVertically(-1));
                 }
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 Theme.lockAncestors(this, false);

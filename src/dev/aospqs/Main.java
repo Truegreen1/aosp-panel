@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.PowerManager;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -28,6 +29,8 @@ public class Main implements IXposedHookLoadPackage {
     private static final String QS_TILE_CLASS = "com.android.systemui.qs.tileimpl.QSTileImpl";
     private static final String QS_FACTORY_CLASS = "com.android.systemui.qs.tileimpl.QSFactoryImpl";
     private static final String SEC_QS_ROOT = "com.android.systemui.samsung.quicksetting.view.SecQSPanelComposeRoot";
+
+    private static final String SHADE_WINDOW = "com.android.systemui.shade.NotificationShadeWindowView";
 
     private static final String[] KEYGUARD_VIEW_IDS = new String[] {
         "keyguard_bottom_area",
@@ -72,7 +75,7 @@ public class Main implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
         if (!SYSTEMUI_PKG.equals(lp.packageName)) return;
-        XposedBridge.log("AOSPQS 1.4 loaded");
+        XposedBridge.log("AOSPQS 1.6 loaded");
 
         XposedBridge.hookAllMethods(
             XposedHelpers.findClass(QS_TILE_CLASS, lp.classLoader),
@@ -104,6 +107,25 @@ public class Main implements IXposedHookLoadPackage {
             });
         } catch (Throwable t) {
             XposedBridge.log("AOSPQS QSFactoryImpl hook skipped: " + t);
+        }
+
+        // Watch the shade window's touches passively so the panel can follow the finger
+        try {
+            XposedBridge.hookAllMethods(ViewGroup.class, "dispatchTouchEvent", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        PanelView pv = panel;
+                        if (pv != null && SHADE_WINDOW.equals(p.thisObject.getClass().getName())) {
+                            pv.onShadeTouch((MotionEvent) p.args[0]);
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log(t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log("AOSPQS touch hook skipped: " + t);
         }
 
         XposedHelpers.findAndHookMethod(View.class, "onAttachedToWindow", new XC_MethodHook() {
@@ -201,6 +223,7 @@ public class Main implements IXposedHookLoadPackage {
                     boolean lockedOrOff = isLockedOrOff(root);
                     boolean wantVisible = !lockedOrOff && isShown(root) && !notificationsShowing(root);
 
+                    p.setShouldShow(wantVisible);
                     float targetAlpha = (p.isSamsungMode() || tiles.isEmpty() || lockedOrOff) ? 1f : 0f;
                     applyRootAlpha(root, targetAlpha);
 

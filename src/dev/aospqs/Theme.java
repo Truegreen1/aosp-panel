@@ -22,10 +22,10 @@ import android.view.animation.OvershootInterpolator;
 final class Theme {
     // Dynamic runtime colors (populated by refreshDynamicPalette, defaults to mint-teal)
     static int SCRIM             = 0x280A0F0F;
-    static int SURFACE           = 0xA81D2424;
-    static int SURFACE_ALT       = 0x992D3636;
-    static int SURFACE_DIM       = 0x7A161C1C;
-    static int GLASS_BORDER      = 0x22FFFFFF;
+    static int SURFACE           = 0xB81C2323;
+    static int SURFACE_ALT       = 0xAD303939;
+    static int SURFACE_DIM       = 0x8C151B1B;
+    static int GLASS_BORDER      = 0x20FFFFFF;
 
     static int ACCENT            = 0xF2AADAD3;
     static int ACCENT_TRACK      = 0xF5AADAD3;
@@ -46,7 +46,7 @@ final class Theme {
     static final int RADIUS_WIDE_OFF    = 32;
     static final int RADIUS_WIDE_ON     = 20;
     static final int RADIUS_COMPACT_OFF = 32;
-    static final int RADIUS_COMPACT_ON  = 18;
+    static final int RADIUS_COMPACT_ON  = 16;
     static final int RADIUS_CARD        = 26;
     static final int RADIUS_CHIP        = 18;
 
@@ -77,12 +77,12 @@ final class Theme {
             ON_ACCENT_SOFT = a100 | 0xFF000000;
         }
         if (n900 != 0) {
-            SURFACE = withAlpha(shiftLightness(n900, 1.25f), 0xA8);
-            SURFACE_DIM = withAlpha(n900, 0x7A);
+            SURFACE = withAlpha(shiftLightness(n900, 1.20f), 0xB8);
+            SURFACE_DIM = withAlpha(n900, 0x8C);
             SCRIM = withAlpha(n900, 0x2A);
         }
         if (n800 != 0) {
-            SURFACE_ALT = withAlpha(n800, 0x99);
+            SURFACE_ALT = withAlpha(n800, 0xAD);
         }
         if (n100 != 0) {
             ON_SURFACE = n100 | 0xFF000000;
